@@ -8,9 +8,21 @@ export type CheckThreshold = typeof checkThresholds[number];
 
 export type DiagramDirection = 'TD' | 'LR';
 
+export type ReviewLanguage = 'english' | 'pull_request';
+
+export async function reviewPresentationSettings(organization: string, db: Pick<ReturnType<typeof database>, 'query'> = database()): Promise<{ diagram_direction: DiagramDirection; review_language: ReviewLanguage }> {
+  const result = await db.query('SELECT diagram_direction, review_language FROM api_review_settings WHERE organization_id=$1', [organization]);
+  return result.rows[0] ?? { diagram_direction: 'TD', review_language: 'english' };
+}
+
 export async function diagramDirection(organization: string, db: Pick<ReturnType<typeof database>, 'query'> = database()): Promise<DiagramDirection> {
-  const result = await db.query('SELECT diagram_direction FROM api_review_settings WHERE organization_id=$1', [organization]);
-  return result.rows[0]?.diagram_direction ?? 'TD';
+  return (await reviewPresentationSettings(organization, db)).diagram_direction;
+}
+
+async function saveReviewLanguage(organization: string, user: string, language: ReviewLanguage) {
+  await database().query(`INSERT INTO api_review_settings(organization_id,updated_by,review_language) VALUES($1,$2,$3)
+    ON CONFLICT(organization_id) DO UPDATE SET review_language=excluded.review_language,updated_by=excluded.updated_by,updated_at=clock_timestamp()`,
+    [organization, user, language]);
 }
 
 async function saveDiagramDirection(organization: string, user: string, direction: DiagramDirection) {
@@ -102,17 +114,22 @@ export async function saveAutomaticFix(organization: string, user: string, enabl
   } catch(error) { await tx.query('ROLLBACK'); throw error; } finally { tx.release(); }
 }
 
-export async function reviewSettings(request: Request, auth: Auth, services = { automaticReviews, saveAutomaticReviews, automaticFix, saveAutomaticFix, ignoredAuthors, saveIgnoredAuthors, checkThreshold, saveCheckThreshold, diagramDirection, saveDiagramDirection }) {
+export async function reviewSettings(request: Request, auth: Auth, services = { automaticReviews, saveAutomaticReviews, automaticFix, saveAutomaticFix, ignoredAuthors, saveIgnoredAuthors, checkThreshold, saveCheckThreshold, reviewPresentationSettings, saveDiagramDirection, saveReviewLanguage }) {
   try {
     const access = await organizationAccess(request, auth);
-    const response = async () => reviewJSON({ automatic: await services.automaticReviews(access.organizationId), auto_fix: (await services.automaticFix(access.organizationId)).auto_fix, ignored_authors: await services.ignoredAuthors(access.organizationId), check_threshold: await services.checkThreshold(access.organizationId), diagram_direction: await services.diagramDirection(access.organizationId), can_manage: access.canManage });
+    const response = async () => reviewJSON({ automatic: await services.automaticReviews(access.organizationId), auto_fix: (await services.automaticFix(access.organizationId)).auto_fix, ignored_authors: await services.ignoredAuthors(access.organizationId), check_threshold: await services.checkThreshold(access.organizationId), ...await services.reviewPresentationSettings(access.organizationId), can_manage: access.canManage });
     if (request.method === 'GET') return await response();
     if (request.method !== 'POST') throw new ReviewError(405, 'Method not allowed.');
     if (!access.canManage) throw new ReviewError(403, 'Only workspace owners and admins can change review automation.');
     const body = await readReviewJSON(request);
     const keys = Object.keys(body);
-    if (keys.length !== 1 || !['automatic','auto_fix','ignored_authors','check_threshold','diagram_direction'].includes(keys[0])) throw new ReviewError(400, 'Choose one review automation setting to update.');
+    if (keys.length !== 1 || !['automatic','auto_fix','ignored_authors','check_threshold','diagram_direction','review_language'].includes(keys[0])) throw new ReviewError(400, 'Choose one review automation setting to update.');
     if (keys[0] === 'ignored_authors') await services.saveIgnoredAuthors(access.organizationId, access.user.id, normalizeIgnoredAuthors(body.ignored_authors));
+    else if (keys[0] === 'review_language') {
+      const language = body.review_language;
+      if (language !== 'english' && language !== 'pull_request') throw new ReviewError(400, 'Choose English or the pull request language.');
+      await services.saveReviewLanguage(access.organizationId, access.user.id, language);
+    }
     else if (keys[0] === 'diagram_direction') {
       const direction = body.diagram_direction;
       if (direction !== 'TD' && direction !== 'LR') throw new ReviewError(400, 'Choose a vertical or horizontal diagram layout.');

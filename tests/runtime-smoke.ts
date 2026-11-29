@@ -61,6 +61,10 @@ try{
  const reviewSettingsPath='/api/review-settings?organizationId='+org;
  assert.deepEqual((await (await request(reviewSettingsPath)).json()).ignored_authors,[]);
  assert.equal((await (await request(reviewSettingsPath)).json()).check_threshold,'P0');
+ assert.equal((await (await request(reviewSettingsPath)).json()).review_language,'english');
+ const languageResponse=await request(reviewSettingsPath,{review_language:'pull_request'});
+ assert.equal(languageResponse.status,200);
+ assert.equal((await (await request(reviewSettingsPath)).json()).review_language,'pull_request');
  const thresholdResponse=await request(reviewSettingsPath,{check_threshold:'P2'});
  assert.equal(thresholdResponse.status,200);assert.equal((await thresholdResponse.json()).check_threshold,'P2');
  assert.equal((await (await request(reviewSettingsPath)).json()).check_threshold,'P2');

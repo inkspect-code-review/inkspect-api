@@ -243,3 +243,20 @@ test('resolution retries across reviews reuse the original app reply without edi
   }
   assert.deepEqual(requests, ['POST']);
 });
+
+test('localized reports link findings and preserve the language of continuing threads', async () => {
+  const { englishPublicationLabels } = await import('../../src/pull-request-report');
+  const { sameIssue } = await import('../../src/continuing-findings');
+  const labels = { ...englishPublicationLabels, findings: 'Bulgular', location: 'Konum', reason: 'Neden',
+    fix: 'Önerilen düzeltme', verification: 'Doğrulama', inline: 'Satır içi bulgular', continued: 'Devam eden bulgular',
+    full_report: 'Raporun tamamını görüntüle' };
+  const body = '### Bulgular\n\n#### P2 · Eksik kontrol\n\nKonum: `a.ts:1..1`\n\n**Neden:** Süre doldu.\n\n**Önerilen düzeltme:** Süreyi kontrol edin.\n\n**Doğrulama:** Deneyin.\n\n[Raporun tamamını görüntüle](https://example.test)';
+  const finding = { id: 'a', title: 'Eksik kontrol' };
+  const inline = '**P2 · Eksik kontrol**\n\nSüre doldu.\n\n**Önerilen düzeltme**\nSüreyi kontrol edin.\n\n**Doğrulama**\nDeneyin.';
+  const posted = linkedFindingSummary(body, [finding], {a: {id:123}}, 'pull', {a:inline}, labels);
+  assert.equal(posted, '### Bulgular\n\n- [Eksik kontrol](pull#discussion_r123)\n\n[Raporun tamamını görüntüle](https://example.test)');
+  const continued = linkedFindingSummary(body, [finding], {a:{continued:123}}, 'pull', {a:inline}, labels);
+  assert.ok(continued.includes('### Devam eden bulgular (1)'));
+  assert.ok(!continued.includes('### Bulgular') && !continued.includes('earlier reviews'));
+  assert.ok(sameIssue(inline, inline.replace('Deneyin.', 'Yeniden deneyin.')));
+});

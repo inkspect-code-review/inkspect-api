@@ -1,9 +1,10 @@
+import { englishPublicationLabels, type PublicationLabels } from './pull-request-report';
 import type { FindingThread } from './pull-request-github';
 
 // Compare the issue and the proposed repair separately. Verification steps and
 // the bot's footer are often identical across unrelated findings.
 function sections(body: string) {
-  const match = /^\*\*[^\n]*? · (.+?)\*\*\n\n([\s\S]+?)\n\n\*\*Suggested fix\*\*\n([\s\S]+?)\n\n\*\*Verification\*\*/.exec(body);
+  const match = /^\*\*[^\n]*? · (.+?)\*\*\n\n([\s\S]+?)\n\n\*\*[^*\n]+\*\*\n([\s\S]+?)\n\n\*\*[^*\n]+\*\*/.exec(body);
   return match && { title: match[1], reason: match[2], fix: match[3] };
 }
 
@@ -40,19 +41,22 @@ type Receipt = { id?: number; continued?: number };
 
 // Version 1 engine summaries render finding sections in report order and may
 // omit a suffix to fit GitHub. Preserve partial or unrecognized sections verbatim.
-export function linkedFindingSummary(report: string, findings: SummaryFinding[], deliveries: Record<string, Receipt>, pullUrl: string, inlineBodies: Record<string, string>) {
+export function linkedFindingSummary(report: string, findings: SummaryFinding[], deliveries: Record<string, Receipt>, pullUrl: string, inlineBodies: Record<string, string>, labels: PublicationLabels = englishPublicationLabels) {
+  if (!findings.length) return report;
   const link = (finding: SummaryFinding, id: number) => {
     const title = finding.title.slice(0, 500).replace(/\s+/g, ' ').replace(/[\\`*_{}\[\]()<>~|@!#&]/g, ch => '&#' + ch.charCodeAt(0) + ';');
     return `- [${title}](${pullUrl}#discussion_r${id})`;
   };
   const linked = new Set<string>();
   let summary = report;
-  const parts = report.split(/^### Findings\n\n/m);
+  const escapeRegex = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const heading = '### ' + labels.findings + '\n\n';
+  const parts = report.split(new RegExp('^' + escapeRegex(heading), 'm'));
   if (parts.length === 2) {
     const [intro, section] = parts;
     // The summary has no finding IDs. Require contiguous v1 blocks in report
     // order and check each heading against the engine's ID-keyed inline body.
-    const block = /#### ([^\n]+)\n\nLocation: [^\n]+\n\n\*\*Reason:\*\* [^\n]*\n\n\*\*Suggested fix:\*\* [^\n]*\n\n\*\*Verification:\*\* [^\n]*\n\n/y;
+    const block = new RegExp(String.raw`#### ([^\n]+)\n\n${escapeRegex(labels.location)}: [^\n]+\n\n\*\*${escapeRegex(labels.reason)}:\*\* [^\n]*\n\n\*\*${escapeRegex(labels.fix)}:\*\* [^\n]*\n\n\*\*${escapeRegex(labels.verification)}:\*\* [^\n]*\n\n`, 'y');
     const blocks: string[] = [];
     const headings = new Set<string>();
     let end = 0;
@@ -64,7 +68,8 @@ export function linkedFindingSummary(report: string, findings: SummaryFinding[],
       end = block.lastIndex;
     }
     const tail = section.slice(end);
-    if (blocks.length === findings.length && /^(?:$|>|\[View the full report|---)/.test(tail)) {
+    const validTail = /^(?:$|>|---)/.test(tail) || tail.startsWith('[' + labels.full_report + '](');
+    if (blocks.length === findings.length && validTail) {
       const body = blocks.map((original, index) => {
         const finding = findings[index];
         const delivery = deliveries[finding.id];
@@ -73,13 +78,13 @@ export function linkedFindingSummary(report: string, findings: SummaryFinding[],
         linked.add(finding.id);
         return link(finding, delivery.id) + '\n\n';
       }).join('');
-      summary = intro + (body ? '### Findings\n\n' + body : '') + tail;
+      summary = intro + (body ? heading + body : '') + tail;
     }
   }
   for (const continued of [false, true]) {
     const rows = findings.filter(f => continued ? deliveries[f.id]?.continued : deliveries[f.id]?.id && !linked.has(f.id));
     if (!rows.length) continue;
-    summary += continued ? `\n\n### Still present from earlier reviews (${rows.length})` : '\n\n### Inline findings';
+    summary += continued ? `\n\n### ${labels.continued} (${rows.length})` : `\n\n### ${labels.inline}`;
     for (const f of rows) {
       const entry = '\n' + link(f, (deliveries[f.id].continued ?? deliveries[f.id].id)!);
       if (Buffer.byteLength(summary + entry) > 64000) break;
