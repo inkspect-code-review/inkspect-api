@@ -14,7 +14,7 @@ import { eligibility, enqueueIndex, lastIndexed, latestIndex, type Worker } from
 import { CheckUnavailable, findingAnchor, PullGitHub, type CheckNotice, type Delivery, type ReviewCheck, type CheckPhase } from "./pull-request-github";
 import { overviewSeverity, overviewSeverities } from "@inkspect/core/lib/review-overview";
 import { originalThread, linkedFindingSummary } from "./continuing-findings";
-import { findingBody, reportBody, safeText } from "./pull-request-report";
+import { findingBody, reportBody, safeText, publicationLabels } from "./pull-request-report";
 import { INVALID_IGNORE, REVIEW_BUDGET_LIMIT, reviewBudgetNotice } from "./engine-contract";
 import { appLogin } from "./pull-request-events";
 import { isIgnoredAuthor, checkThresholds, type CheckThreshold } from "./review-settings";
@@ -55,6 +55,11 @@ export async function advancePull(row: Workflow, worker: Binding, github: PullGi
   const claims = { tenant: row.organization_id, subject: worker.subject, connection: row.connection_id,
     installation: Number(row.installation_id), repository: Number(row.repository_id) };
   const send = (path: string, method: 'GET' | 'POST' = 'GET', body?: object) => services.engineRequest(path, method, body, claims);
+  let cachedReport: { job: string; response: Promise<ReportResponse> } | undefined;
+  function completedReport(id: string) {
+    if (cachedReport?.job !== id) cachedReport = { job: id, response: send(`/jobs/${id}/report`) as Promise<ReportResponse> };
+    return cachedReport.response;
+  }
   const current = await github.snapshot();
   await guardBinding();
   const reviewLink = (job?: string) => {
@@ -196,8 +201,8 @@ export async function advancePull(row: Workflow, worker: Binding, github: PullGi
         message.kind, () => saveMessage(message), guard, thread ? { reply_to: thread } : {});
     };
     if (message.intent === 'explain') {
-      const explanation = parent?.body?.replace(/^<!--[^\n]*-->\n/, '').split(/\n\n(?:Reply “fixed”|Comment `@|New pushes trigger an automatic review)/)[0];
-      await reply(explanation ? `The evidence and suggested change for this finding are:\n\n${explanation}\n\nPush a fix and comment \`${reviewCommand}\` to have it checked against the latest code.` : `I review new pushes and keep the first comment up to date. Comment \`${reviewCommand}\` to request another review. Include @${appLogin()} when addressing me in a finding thread.`);
+      const explanation = parent?.body?.replace(/^<!--[^\n]*-->\n/, '');
+      await reply(explanation || `I review new pushes and keep the first comment up to date. Comment \`${reviewCommand}\` to request another review. Include @${appLogin()} when addressing me in a finding thread.`);
       message.state.done = true; await saveMessage(message); continue;
     }
     if (!message.state.eyes) {
@@ -228,7 +233,10 @@ export async function advancePull(row: Workflow, worker: Binding, github: PullGi
       message.state.requested = true; await saveMessage(message);
     }
     if (job && terminal(job.job.status) && message.state.job === job.job.id) {
-      await reply(`The follow-up review of \`${s.head}\` ${job.job.status === 'completed' ? 'is complete' : 'could not complete'}. The [first comment](https://github.com/${worker.full_name}/pull/${row.number}#issuecomment-${s.summary!.id}) contains the latest result.`);
+      const labels = job.job.status === 'completed' ? publicationLabels((await completedReport(job.job.id)).report) : undefined;
+      const commentURL = `https://github.com/${worker.full_name}/pull/${row.number}#issuecomment-${s.summary!.id}`;
+      await reply(labels ? labels.followup.replace(/\{(link|revision)\}/g, (_, key) =>
+        key === 'link' ? `[${labels.first_comment}](${commentURL})` : '`' + s.head + '`') : `The follow-up review of \`${s.head}\` ${job.job.status === 'completed' ? 'is complete' : 'could not complete'}. The [first comment](https://github.com/${worker.full_name}/pull/${row.number}#issuecomment-${s.summary!.id}) contains the latest result.`);
       message.state.done = true; await saveMessage(message);
     } else if (note) {
       await reply(`I’m reviewing \`${s.head}\` again with your note added to the review context. I’ll update this reply and the first comment when the review finishes.`);
@@ -319,7 +327,7 @@ export async function advancePull(row: Workflow, worker: Binding, github: PullGi
   }
   await services.reviewLifecycle.settle(row.organization_id, job);
   if (job.job.status === 'completed') {
-    const result = await send(`/jobs/${s.job}/report`) as ReportResponse;
+    const result = await completedReport(s.job!);
     // Stored report reads do not contact GitHub and return `not_checked`.
     // Bind the report to this job and the live PR snapshot instead; deliver's
     // guard checks GitHub again immediately before each comment is written.
@@ -333,7 +341,13 @@ export async function advancePull(row: Workflow, worker: Binding, github: PullGi
     const cutoff = checkThresholds.indexOf(threshold);
     const blocking = result.report.findings.some(finding => overviewSeverities.indexOf(overviewSeverity(finding.severity)) <= cutoff);
     const complete = result.report.run.coverage_complete && !result.report.verification_gaps.some(gap => gap.blocking);
-    await reviewCheck(blocking ? 'blocking' : complete ? 'clean' : 'incomplete');
+    const labels = publicationLabels(result.report);
+    const phase = blocking ? 'blocking' : complete ? 'clean' : 'incomplete';
+    const range = threshold === 'P0' ? 'P0' : `P0–${threshold}`;
+    await reviewCheck(phase, labels && {
+      title: labels[`check_${phase}`],
+      summary: phase === 'incomplete' ? labels.incomplete : labels.check_range.replace('{range}', range),
+    });
     const report = reportBody(result.report);
     const deliveries = s.findings ??= {};
     const lines = await github.changedLines();
@@ -368,7 +382,7 @@ export async function advancePull(row: Workflow, worker: Binding, github: PullGi
       // Link only confirmed deliveries. On a rejected/uncertain inline post
       // the summary still contains the full finding while the worker retries.
       await publish(linkedFindingSummary(report, result.report.findings, deliveries,
-        `https://github.com/${worker.full_name}/pull/${row.number}`, result.report.presentation?.github_findings ?? {}));
+        `https://github.com/${worker.full_name}/pull/${row.number}`, result.report.presentation?.github_findings ?? {}, labels));
     }
     if (resolving) {
       if (s.resolutionJob !== s.job) {

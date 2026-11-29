@@ -3,7 +3,7 @@ import { loadJob, type EngineJob } from './engine-store';
 import type { Worker } from './repository-store';
 import { PullGitHub, type Delivery, type FindingThread } from './pull-request-github';
 import { sameIssue } from './continuing-findings';
-import { findingBody } from './pull-request-report';
+import { englishPublicationLabels, findingBody, publicationLabels } from './pull-request-report';
 import type { ReviewReport } from '@inkspect/core/lib/review-types';
 
 type PriorFinding = { thread: string; path: string; title: string; reason: string; suggestion: string };
@@ -83,7 +83,9 @@ export async function publishResolutions(github: PullGitHub, report: FollowupRep
     const repo = github.root.slice('/repos/'.length);
     const path = resolution.path.split('/').map(part => encodeURIComponent(part).replaceAll('(', '%28').replaceAll(')', '%29')).join('/');
     const evidence = `https://github.com/${repo}/blob/${head}/${path}#L${resolution.line}`;
-    const body = `Verified in \`${head.slice(0, 12)}\`. ${markdownText(resolution.explanation)}\n\n[View the reviewed change](${evidence})`;
+    const labels = publicationLabels(report) ?? englishPublicationLabels;
+    const verified = labels.verified.replace('{revision}', '`' + head.slice(0, 12) + '`');
+    const body = `${verified} ${markdownText(resolution.explanation)}\n\n[${labels.view_change}](${evidence})`;
     await guard();
     await github.deliver(delivery, `<!-- inkspect:resolution:${report.run.id}:${thread.id} -->`, body, 'inline', save, guard, { reply_to: thread.id }, 'first-resolution');
     await guard();
