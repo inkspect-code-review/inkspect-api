@@ -36,8 +36,13 @@ export async function checkEmptyIndex({ pool, org, userId, request, start }: {
     await writeFile(binary, `#!${process.execPath}\nimport{appendFileSync,readFileSync,writeFileSync}from'node:fs';
 appendFileSync(${JSON.stringify(engineCalls)},process.argv[2]+'\\n');
 if(process.argv[2]==='--version'){console.log('synthetic-engine');process.exit(0);}
-if(readFileSync(${JSON.stringify(mode)},'utf8')!=='commit')process.exit(91);
+const mode=readFileSync(${JSON.stringify(mode)},'utf8');
+if(!['commit','empty-tree'].includes(mode))process.exit(91);
 const args=process.argv.slice(2),job=JSON.parse(readFileSync(args[args.indexOf('--job')+1],'utf8'));
+if(mode==='empty-tree'){
+ writeFileSync(args[args.indexOf('--out')+1],JSON.stringify({revision:job.head_sha,indexed:true,chunks:0,embedded:0,reused:0,scan:{measured:true,stage:'completed',total:0,processed:0,read:0,chunks:0,skipped:0},description_sources:[]}));
+ process.exit(0);
+}
 writeFileSync(args[args.indexOf('--out')+1],JSON.stringify({revision:job.head_sha,indexed:true,chunks:1,embedded:1,reused:0,scan:{measured:true,stage:'reading',total:1,processed:1,read:1,chunks:1,skipped:0},description_sources:[{path:'README.md',content:'# Synthetic repository'}]}));
 `, { mode: 0o700 });
     await writeFile(preload, `import{readFile,appendFile}from'node:fs/promises';
@@ -48,7 +53,8 @@ globalThis.fetch=async(input,init)=>{
   if(url.pathname==='/repos/fixture/empty/installation')return Response.json({id:44,app_id:1});
   if(url.pathname==='/app/installations/44/access_tokens')return Response.json({token:'synthetic-test-token',repositories:[{id:17}]});
   if(url.pathname==='/repos/fixture/empty')return Response.json({id:17,full_name:'fixture/empty',default_branch:'main',size:0});
-  if(url.pathname==='/repos/fixture/empty/commits')return mode==='empty'?Response.json({message:'Git Repository is empty.'},{status:409}):mode==='denied'?Response.json({message:'Forbidden'},{status:403}):Response.json([{sha:'a'.repeat(40)}]);
+  if(url.pathname==='/repos/fixture/empty/git/commits/'+'b'.repeat(40))return Response.json({sha:'b'.repeat(40),tree:{sha:'4b825dc642cb6eb9a060e54bf8d69288fbee4904'}});
+  if(url.pathname==='/repos/fixture/empty/commits')return mode==='empty'?Response.json({message:'Git Repository is empty.'},{status:409}):mode==='denied'?Response.json({message:'Forbidden'},{status:403}):Response.json([{sha:(mode==='empty-tree'?'b':'a').repeat(40)}]);
  }
  if(url.hostname==='bedrock-runtime.eu-west-2.amazonaws.com'&&mode==='commit')return Response.json({output:{message:{role:'assistant',content:[{text:JSON.stringify({purpose:'Synthetic repository',architecture:[],technologies:[],evidence:['README.md']})}]}},usage:{inputTokens:5,outputTokens:5,totalTokens:10},metrics:{latencyMs:1},stopReason:'end_turn'});
  throw new Error('Unexpected external request in fixture');
@@ -65,7 +71,7 @@ globalThis.fetch=async(input,init)=>{
       GITHUB_APP_ID: '1', GITHUB_APP_PRIVATE_KEY_FILE: key, INKSPECT_ENGINE_SECRET: 'synthetic-engine-service-secret-'.repeat(2),
       INKSPECT_RUST_BINARY: binary, INKSPECT_RUST_HOST_CONFIG: host, INKSPECT_RUST_STATE: temporary });
     const endpoint = (action: string) => '/api/repositories?' + new URLSearchParams({ organizationId: org, repository: '17', action });
-    async function run(expected: 'empty' | 'failed' | 'completed') {
+    async function run(expected: 'empty' | 'empty_branch' | 'failed' | 'completed') {
       const response = await request(endpoint('index'), { requestId: randomUUID() });
       assert.equal(response.status, 202, await response.clone().text());
       const id = (await response.json()).index.id;
@@ -80,6 +86,11 @@ globalThis.fetch=async(input,init)=>{
             assert.equal(index.progress.scan.measured, true); assert.equal(index.progress.scan.total, 0);
             assert.match(index.progress.logs.at(-1).message, /This repository is empty/);
             assert.equal(eligibility.allowed, true, 'first-commit retry stays enabled');
+          } else if (expected === 'empty_branch') {
+            assert.equal(index.status, 'completed', JSON.stringify(index.progress));
+            assert.equal(index.progress.stage, expected);
+            assert.equal(index.progress.indexed, true);
+            assert.equal(index.progress.summary, undefined);
           } else { assert.equal(index.status, expected, JSON.stringify(index.progress)); assert.equal(index.progress.stage, expected); }
           return index;
         }
@@ -92,11 +103,20 @@ globalThis.fetch=async(input,init)=>{
     assert.doesNotMatch(await readFile(upstreamCalls, 'utf8'), /bedrock/, 'empty repository never calls the model');
     await writeFile(mode, 'denied'); await run('failed');
     assert.doesNotMatch(await readFile(upstreamCalls, 'utf8'), /bedrock/);
+    await writeFile(mode, 'empty-tree');
+    const emptyBranch = await run('empty_branch');
+    assert.doesNotMatch(await readFile(upstreamCalls, 'utf8'), /bedrock/, 'a commit with no files never calls the description model');
+    const summaryUsage = await pool.query('SELECT 1 FROM workspace_provider_usage WHERE organization_id=$1 AND operation_id=$2', [org, `summary:${emptyBranch.id}`]);
+    assert.equal(summaryUsage.rowCount, 0, 'no description usage is recorded');
+    const analyze = await request(endpoint('analyze'), { requestId: randomUUID() });
+    assert.equal(analyze.status, 409);
+    // Isolate the populated case from the API server's unmocked freshness lookup.
+    await pool.query(`DELETE FROM "${schema}".repository_indexes WHERE tenant_id=$1 AND repository_id=$2 AND id=$3`, [org, String(repository), emptyBranch.id]);
     await writeFile(mode, 'commit'); const populated = await run('completed');
     assert.equal(populated.progress.indexed, true); assert.equal(populated.progress.revision, 'a'.repeat(40));
     assert.equal(populated.progress.summary.purpose, 'Synthetic repository');
     assert.match(await readFile(engineCalls, 'utf8'), /service/);
-    return { empty: 'passed', accessFailure: 'passed', firstCommitRetry: 'passed' };
+    return { empty: 'passed', emptyDefaultBranch: 'passed', accessFailure: 'passed', firstCommitRetry: 'passed' };
   } finally {
     if (worker && worker.exitCode === null) { const stopped = once(worker, 'exit'); worker.kill('SIGTERM'); await Promise.race([stopped, delay(5000).then(() => { if (worker?.exitCode === null) worker.kill('SIGKILL'); })]); }
     await rm(temporary, { recursive: true, force: true });

@@ -243,3 +243,86 @@ test('resolution retries across reviews reuse the original app reply without edi
   }
   assert.deepEqual(requests, ['POST']);
 });
+
+test('localized reports link findings and preserve the language of continuing threads', async () => {
+  const { englishPublicationLabels } = await import('../../src/pull-request-report');
+  const { sameIssue } = await import('../../src/continuing-findings');
+  const labels = { ...englishPublicationLabels, findings: 'Bulgular', location: 'Konum', reason: 'Neden',
+    fix: 'Önerilen düzeltme', verification: 'Doğrulama', inline: 'Satır içi bulgular', continued: 'Devam eden bulgular',
+    full_report: 'Raporun tamamını görüntüle' };
+  const body = '### Bulgular\n\n#### P2 · Eksik kontrol\n\nKonum: `a.ts:1..1`\n\n**Neden:** Süre doldu.\n\n**Önerilen düzeltme:** Süreyi kontrol edin.\n\n**Doğrulama:** Deneyin.\n\n[Raporun tamamını görüntüle](https://example.test)';
+  const finding = { id: 'a', title: 'Eksik kontrol' };
+  const inline = '**P2 · Eksik kontrol**\n\nSüre doldu.\n\n**Önerilen düzeltme**\nSüreyi kontrol edin.\n\n**Doğrulama**\nDeneyin.';
+  const posted = linkedFindingSummary(body, [finding], {a: {id:123}}, 'pull', {a:inline}, labels);
+  assert.equal(posted, '### Bulgular\n\n- [Eksik kontrol](pull#discussion_r123)\n\n[Raporun tamamını görüntüle](https://example.test)');
+  const continued = linkedFindingSummary(body, [finding], {a:{continued:123}}, 'pull', {a:inline}, labels);
+  assert.ok(continued.includes('### Devam eden bulgular (1)'));
+  assert.ok(!continued.includes('### Bulgular') && !continued.includes('earlier reviews'));
+  assert.ok(sameIssue(inline, inline.replace('Deneyin.', 'Yeniden deneyin.')));
+});
+
+test('verified thread resolution uses a repository-scoped contents writer and checks the mutation receipt', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'inkspect-resolve-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const privateKey = join(directory, 'test.pem');
+  await writeFile(privateKey, generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' }));
+  const worker = { full_name: 'team/repo', repository_id: '17', installation_id: '44', app_id: '1', private_key_file: privateKey } as Worker;
+  let contents = 'read', writes = 0, tokens = 0;
+  let reply: object = { data: { resolveReviewThread: { thread: { id: 'thread', isResolved: true } } } };
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    const path = new URL(url).pathname;
+    if (path.endsWith('/installation')) return Response.json({ id: 44, app_id: 1, permissions: { contents } });
+    const body = JSON.parse(String(init.body));
+    if (path.endsWith('/access_tokens')) {
+      assert.deepEqual(body.repository_ids, [17]);
+      const writer = body.permissions.contents === 'write';
+      assert.deepEqual(body.permissions, { metadata: 'read', pull_requests: 'write', ...(writer ? { contents: 'write' } : {}) });
+      if (writer) tokens++;
+      return Response.json({ token: writer ? 'resolver' : 'publisher', repositories: [{ id: 17 }] });
+    }
+    assert.equal(path, '/graphql');
+    assert.equal(new Headers(init.headers).get('authorization'), 'Bearer resolver');
+    assert.match(body.query, /^mutation .*resolveReviewThread/);
+    assert.deepEqual(body.variables, { thread: 'thread' });
+    writes++;
+    return Response.json(reply);
+  });
+  const open = () => PullGitHub.open(worker, 1, new AbortController().signal);
+  assert.equal(await (await open()).resolveFindingThread('thread'), false);
+  assert.equal(writes, 0);
+  contents = 'write';
+  const client = await open();
+  assert.equal(await client.resolveFindingThread('thread'), undefined);
+  reply = { errors: [{ type: 'FORBIDDEN' }] };
+  assert.equal(await client.resolveFindingThread('thread'), false);
+  reply = { data: { resolveReviewThread: { thread: { id: 'thread', isResolved: false } } } };
+  await assert.rejects(client.resolveFindingThread('thread'), /Cannot confirm/);
+  reply = { errors: [{ type: 'RATE_LIMITED' }] };
+  await assert.rejects(client.resolveFindingThread('thread'), /Cannot confirm/);
+  assert.equal(tokens, 1);
+  assert.equal(writes, 4);
+});
+
+test('dashboard thread snapshots include historical roots, reject foreign markers, and reflect reopening', async () => {
+  let closed = true;
+  const root = (body: string, login = 'review-app[bot]') => ({
+    fullDatabaseId: 7, body, author: { __typename: 'Bot', login }
+  });
+  const marked = '<!-- inkspect:finding:flow:job:f -->\nOriginal';
+  const client = Object.assign(Object.create(PullGitHub.prototype), {
+    worker: {full_name:'team/repo'}, number:1, appSlug:'review-app',
+    githubRequest: async (_path: string,_method: string, body: {variables:{cursor:string|null}}) => {
+      const first = body.variables.cursor === null;
+      const roots = first ? [root(marked,'other[bot]'),root(marked.replace('flow','another'))] : [root(marked)];
+      return { data: { repository: { pullRequest: { reviewThreads: {
+        nodes: roots.map(r => ({ isOutdated:true, isResolved:closed, comments:{nodes:[r]} })),
+        pageInfo:{ hasNextPage:first,endCursor:first?'next':null }
+      } } } } };
+    },
+  });
+  assert.deepEqual(await client.resolvedFindingThreads('flow'), {'job:f':'7'});
+  closed = false;
+  assert.deepEqual(await client.resolvedFindingThreads('flow'), {});
+  client.githubRequest = async () => ({errors:[{message:'unavailable'}]});
+  await assert.rejects(client.resolvedFindingThreads('flow'), /Incomplete/);
+});

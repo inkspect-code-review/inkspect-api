@@ -1,4 +1,5 @@
 import { GitHubFailure } from './pull-request-github';
+import { writeReviewKnowledge } from './review-knowledge';
 import { priorFindings } from './finding-followup';
 import { enqueueAutomaticFixes } from "./engine-auto-fix-core";
 import { scheduleBackgroundWork } from "./engine-background";
@@ -6,7 +7,7 @@ import { isFix, runFix, handleFix } from "./engine-fix-core";
 import type { EngineWorkerPolicy } from "./engine-worker-policy";
 import { engineDiagnostic } from "./engine-diagnostics";
 import { createServer } from 'node:http';
-import { readFile, mkdir } from 'node:fs/promises';
+import { readFile, mkdir, rm } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { randomUUID } from 'node:crypto';
@@ -17,17 +18,98 @@ import { createEngineHandler } from "./engine-http-core";
 import { validateHost, schemaName, engineFailure, INVALID_IGNORE } from "./engine-contract";
 import { authorizedWorker, jobClaims, event, type EngineJob } from "./engine-store";
 import { runRust, readJournal } from "./engine-process";
-import { EmptyRepository, MetadataFailure, repositoryToken, fetchRepositoryRevision } from "./metadata";
+import { EmptyRepository, MetadataFailure, repositoryToken, fetchRepositoryRevision, revisionHasEmptyTree } from "./metadata";
 import type { Worker } from "./repository-store";
 import { connectedRepositories, repositoryIdentity } from "./connected-repositories";
 import { saveReviewModels } from "@inkspect/core/lib/review-models";
 import { verifyIndexAccess, indexOperation } from "@inkspect/core/lib/repository-store";
-import { claimReview, recoverReview } from "./engine-queue";
+import { claimReview, queuedReviews, recoverReview } from "./engine-queue";
 import { describeRepository } from "./engine-description";
 import { ReviewError } from "@inkspect/core/lib/review-access";
-import { indexStage, mergeIndexProgress, needsIndexStats } from "./engine-index-progress";
+import { emptyBranchProgress, indexStage, mergeIndexProgress, needsIndexStats } from "./engine-index-progress";
 import { backfillIndexStats } from "./engine-index-stats";
 
+export async function runReviewJob(job: EngineJob, policy: EngineWorkerPolicy, generation: string,
+  draining: () => boolean, parallelPulls = false) {
+  const state = process.env.INKSPECT_RUST_STATE || '/var/lib/inkspect/rust';
+  const lock = await database().connect(), controller = new AbortController();
+  let knowledgeFile: string | undefined;
+  let claimed = false;
+  const lost = () => controller.abort(); lock.on('error', lost);
+  let heartbeat: NodeJS.Timeout | undefined;
+  const lockKey = `rust-review:${job.id}`;
+  try {
+    if (!(await lock.query('SELECT pg_try_advisory_lock(hashtextextended($1,0)) AS ok', [lockKey])).rows[0].ok) return;
+    const runtime = (await lock.query('SELECT generation FROM api_engine_runtime WHERE id')).rows[0];
+    if (draining() || runtime.generation !== generation) return;
+    claimed = await claimReview(lock, job, generation, parallelPulls);
+    if (!claimed) return;
+    await event(job.id, 'review.started');
+    let watching = false;
+    heartbeat = setInterval(async () => {
+      if (watching) return; watching = true;
+      try {
+        await authorizedWorker(jobClaims(job));
+        const live = (await lock.query('SELECT cancel_requested FROM api_engine_job WHERE id=$1', [job.id])).rows[0];
+        if (!live || live.cancel_requested) controller.abort();
+      } catch { controller.abort(); } finally { watching = false; }
+    }, 3000);
+    const worker = await authorizedWorker(jobClaims(job));
+    while (!(await policy.allowed(job)).allowed) {
+      await database().query("UPDATE api_engine_job SET status='paused' WHERE id=$1", [job.id]);
+      await delay(2000, undefined, { signal: controller.signal });
+    }
+    await database().query("UPDATE api_engine_job SET status='running' WHERE id=$1", [job.id]);
+    const token = isFix(job) ? '' : await repositoryToken(worker, controller.signal, true, true);
+    const [owner, repo] = worker.full_name.split('/');
+    const credential = !isFix(job) ? await policy.credential(job) : undefined;
+    let hasKnowledge = false;
+    if (!isFix(job)) {
+      const workdir = resolve(state, job.id);
+      await mkdir(workdir, { recursive: true, mode: 0o700 });
+      knowledgeFile = resolve(workdir, 'workspace-knowledge.ndjson');
+      hasKnowledge = await writeReviewKnowledge(job, knowledgeFile, controller.signal);
+    }
+    const result = isFix(job) ? await runFix(policy.fix, job, worker, controller.signal) : await (policy.runRust ?? runRust)('review', job.host_config, { run_id: job.id, tenant_id: job.organization_id, repository_id: job.repository_id,
+      owner, repo, pull_number: job.request.number, base_sha: job.snapshot.base, head_sha: job.snapshot.head,
+      has_workspace_knowledge: hasKnowledge,
+      prior_findings: await priorFindings(job, worker, controller.signal).catch(error => {
+        controller.signal.throwIfAborted();
+        console.warn(JSON.stringify({ event: 'review.prior_findings_unavailable', job: job.id,
+          status: error instanceof GitHubFailure || error instanceof MetadataFailure ? error.status : undefined }));
+        return [];
+      }),
+      review_notes: job.request.review_notes || [], auto_review: false, publish_inline_comments: false }, {}, token, job.id, controller.signal, credential);
+    await authorizedWorker(jobClaims(job));
+    const report = result.report;
+    if (!isFix(job) && report && (report.run?.id !== job.id || report.run?.target?.tenant_id !== job.organization_id || report.run.target.repository_id !== job.repository_id
+      || report.run.target.revision_id !== job.snapshot.head || report.run.base?.revision_id !== job.snapshot.base || !Array.isArray(report.findings))) throw new Error('Report identity mismatch');
+    if (report && !isFix(job)) {
+      // Legacy consumers still expect these empty compatibility arrays.
+      report.evidence ??= []; report.assessments ??= [];
+    }
+    const receipt = policy.receipt(job, result.events);
+    await policy.retrieval(job, result.events);
+    const row = (await database().query<EngineJob>(`UPDATE api_engine_job SET status=CASE WHEN $2::jsonb->>'commit' IS NOT NULL THEN 'completed' WHEN cancel_requested THEN 'cancelled' WHEN $2::jsonb IS NOT NULL THEN 'completed' ELSE 'failed' END,
+      report=$2,billing_usage=$3,error_code=$4,snapshot=snapshot || $5::jsonb,finished_at=now() WHERE id=$1 RETURNING *`, [job.id, report || null, receipt, report ? null : engineFailure(result.events) ?? null,
+      report?{}:{failure:engineDiagnostic(job.id,result.events)??null}])).rows[0];
+    await event(job.id, `review.${row.status}`);
+    await policy.settle(row);
+  } catch (error) {
+    if (!claimed) throw error;
+    // Unknown provider outcomes remain explicitly unmeasured, never retried.
+    const events = await readJournal(resolve(state, job.id)).catch(() => [{ kind: 'journal.unavailable' }]);
+    await database().query(`UPDATE api_engine_job SET status=CASE WHEN cancel_requested THEN 'cancelled' ELSE 'failed' END,
+      billing_usage=$2,error_code=coalesce(error_code,$4),snapshot=snapshot || $5::jsonb,finished_at=now() WHERE id=$1 AND owner=$3 AND status IN ('running','paused')`,
+    [job.id, policy.receipt(job, events), generation, isFix(job) && error instanceof ReviewError ? error.status === 409 ? 'fix.stale' : 'fix.permission' : 'engine.failed',
+      {failure:engineDiagnostic(job.id,events)??null}]);
+  } finally {
+    if (heartbeat) clearInterval(heartbeat);
+    if (knowledgeFile) await rm(knowledgeFile, { force: true }).catch(() => {});
+    lock.removeListener('error', lost);
+    await lock.query('SELECT pg_advisory_unlock(hashtextextended($1,0))', [lockKey]).catch(() => {}); lock.release(true);
+  }
+}
 export async function runEngineWorker(policy: EngineWorkerPolicy) {
 process.umask(0o077);
 const host = validateHost(JSON.parse(await readFile(process.env.INKSPECT_RUST_HOST_CONFIG || '/etc/inkspect/rust-host.json', 'utf8')));
@@ -42,13 +124,13 @@ await mkdir(state, { recursive: true, mode: 0o700 });
 await promisify(execFile)(process.env.INKSPECT_RUST_BINARY || '/usr/local/bin/inkspect-engine', ['--version'], { timeout: 10000, maxBuffer: 4096 });
 await database().query('SELECT generation FROM api_engine_runtime WHERE id');
 let draining = false, active = 0, healthy = 0;
-const controllers = new Set<AbortController>();
+const reviewWorkers = new Set<string>();
 const track = async <T>(work: () => Promise<T>) => {
   if (active >= 2) throw new ReviewError(503, 'The engine is busy. Please retry shortly.');
   active++; try { return await work(); } finally { active--; }
 };
 const server = createServer(createEngineHandler(host, () => Date.now() - healthy < 30000 ?
-  { status: draining ? 'draining' : 'ready', engine: 'rust', generation, version: process.env.INKSPECT_VERSION, active } : null, track, policy.http));
+  { status: draining ? 'draining' : 'ready', engine: 'rust', generation, version: process.env.INKSPECT_VERSION, active: active + reviewWorkers.size } : null, track, policy.http, { runRust: policy.runRust ?? runRust }));
 server.listen(port, '127.0.0.1');
 // Deployments stop claims only. In-flight reviews, index writes and HTTP work
 // keep their contexts, advisory locks and children until completion.
@@ -76,73 +158,6 @@ async function provision(register: boolean) {
     await saveReviewModels({ tenant: repo.organization, connection: repo.connection, installation: repo.installation, repository: repo.repository }, origin,
       { default_model_id: host.model_id, region: host.model_region, checked_at: new Date().toISOString(), models: [{ id: host.model_id, name: host.model_id,
         provider: 'bedrock', routing: 'global', available: true, input_nano_usd: host.input_nano_usd, output_nano_usd: host.output_nano_usd, budget_nano_usd: policy.http.reviewBudgetNanoUsd ?? host.budget_nano_usd }] }, database());
-  }
-}
-async function runReview(job: EngineJob) {
-  const lock = await database().connect(), controller = new AbortController();
-  controllers.add(controller);
-  const lost = () => controller.abort(); lock.on('error', lost);
-  let heartbeat: NodeJS.Timeout | undefined;
-  const lockKey = `rust-review:${job.id}`;
-  try {
-    if (!(await lock.query('SELECT pg_try_advisory_lock(hashtextextended($1,0)) AS ok', [lockKey])).rows[0].ok) return;
-    const runtime = (await lock.query('SELECT generation FROM api_engine_runtime WHERE id')).rows[0];
-    if (draining || runtime.generation !== generation) return;
-    if (!await claimReview(lock, job, generation)) return;
-    await event(job.id, 'review.started');
-    let watching = false;
-    heartbeat = setInterval(async () => {
-      if (watching) return; watching = true;
-      try {
-        await authorizedWorker(jobClaims(job));
-        const live = (await lock.query('SELECT cancel_requested FROM api_engine_job WHERE id=$1', [job.id])).rows[0];
-        if (!live || live.cancel_requested) controller.abort();
-      } catch { controller.abort(); } finally { watching = false; }
-    }, 3000);
-    const worker = await authorizedWorker(jobClaims(job));
-    while (!(await policy.allowed(job)).allowed) {
-      await database().query("UPDATE api_engine_job SET status='paused' WHERE id=$1", [job.id]);
-      await delay(2000, undefined, { signal: controller.signal });
-    }
-    await database().query("UPDATE api_engine_job SET status='running' WHERE id=$1", [job.id]);
-    const token = isFix(job) ? '' : await repositoryToken(worker, controller.signal, true, true);
-    const [owner, repo] = worker.full_name.split('/');
-    const credential = !isFix(job) ? await policy.credential(job) : undefined;
-    const result = isFix(job) ? await runFix(policy.fix, job, worker, controller.signal) : await (policy.runRust ?? runRust)('review', job.host_config, { run_id: job.id, tenant_id: job.organization_id, repository_id: job.repository_id,
-      owner, repo, pull_number: job.request.number, base_sha: job.snapshot.base, head_sha: job.snapshot.head,
-      prior_findings: await priorFindings(job, worker, controller.signal).catch(error => {
-        controller.signal.throwIfAborted();
-        console.warn(JSON.stringify({ event: 'review.prior_findings_unavailable', job: job.id,
-          status: error instanceof GitHubFailure || error instanceof MetadataFailure ? error.status : undefined }));
-        return [];
-      }),
-      review_notes: job.request.review_notes || [], auto_review: false, publish_inline_comments: false }, {}, token, job.id, controller.signal, credential);
-    await authorizedWorker(jobClaims(job));
-    const report = result.report;
-    if (!isFix(job) && report && (report.run?.id !== job.id || report.run?.target?.tenant_id !== job.organization_id || report.run.target.repository_id !== job.repository_id
-      || report.run.target.revision_id !== job.snapshot.head || report.run.base?.revision_id !== job.snapshot.base || !Array.isArray(report.findings))) throw new Error('Report identity mismatch');
-    if (report && !isFix(job)) {
-      // Legacy consumers still expect these empty compatibility arrays.
-      report.evidence ??= []; report.assessments ??= [];
-    }
-    const receipt = policy.receipt(job, result.events);
-    await policy.retrieval(job, result.events);
-    const row = (await database().query<EngineJob>(`UPDATE api_engine_job SET status=CASE WHEN $2::jsonb->>'commit' IS NOT NULL THEN 'completed' WHEN cancel_requested THEN 'cancelled' WHEN $2::jsonb IS NOT NULL THEN 'completed' ELSE 'failed' END,
-      report=$2,billing_usage=$3,error_code=$4,snapshot=snapshot || $5::jsonb,finished_at=now() WHERE id=$1 RETURNING *`, [job.id, report || null, receipt, report ? null : engineFailure(result.events) ?? null,
-      report?{}:{failure:engineDiagnostic(job.id,result.events)??null}])).rows[0];
-    await event(job.id, `review.${row.status}`);
-    await policy.settle(row);
-  } catch (error) {
-    // Unknown provider outcomes remain explicitly unmeasured, never retried.
-    const events = await readJournal(resolve(state, job.id)).catch(() => [{ kind: 'journal.unavailable' }]);
-    await database().query(`UPDATE api_engine_job SET status=CASE WHEN cancel_requested THEN 'cancelled' ELSE 'failed' END,
-      billing_usage=$2,error_code=coalesce(error_code,$4),snapshot=snapshot || $5::jsonb,finished_at=now() WHERE id=$1 AND owner=$3 AND status IN ('running','paused')`,
-    [job.id, policy.receipt(job, events), generation, isFix(job) && error instanceof ReviewError ? error.status === 409 ? 'fix.stale' : 'fix.permission' : 'engine.failed',
-      {failure:engineDiagnostic(job.id,events)??null}]);
-  } finally {
-    if (heartbeat) clearInterval(heartbeat);
-    controllers.delete(controller); lock.removeListener('error', lost);
-    await lock.query('SELECT pg_advisory_unlock(hashtextextended($1,0))', [lockKey]).catch(() => {}); lock.release(true);
   }
 }
 async function runIndex(worker: Worker) {
@@ -194,7 +209,7 @@ async function runIndex(worker: Worker) {
     row.progress.revision = revision;
     const token = await repositoryToken(worker, abort.signal, true);
     const [owner, repo] = worker.full_name.split('/');
-    const result = await runRust(row.progress.analyze_only ? 'describe' : 'index', host, { run_id: row.id, tenant_id: worker.organization_id, repository_id: worker.repository_id,
+    const result = await (policy.runRust ?? runRust)(row.progress.analyze_only ? 'describe' : 'index', host, { run_id: row.id, tenant_id: worker.organization_id, repository_id: worker.repository_id,
       owner, repo, pull_number: 1, base_sha: revision, head_sha: revision }, {}, token, `index-${randomUUID()}`, abort.signal, undefined,
       row.progress.analyze_only ? undefined : async update => {
         if (abort.signal.aborted) return;
@@ -217,14 +232,23 @@ async function runIndex(worker: Worker) {
       throw new Error('Index failed');
     }
     const { description_sources: sources, ...indexed } = result.report;
-    let progress = indexStage(mergeIndexProgress(row.progress, indexed), 'summarizing', 'Index saved. Generating the repository description.');
-    await lock.query(`UPDATE ${table} SET progress=$4,updated_at=now() WHERE tenant_id=$1 AND repository_id=$2 AND id=$3 AND status='running'`, [worker.organization_id, worker.repository_id, row.id, progress]);
+    let progress = mergeIndexProgress(row.progress, indexed);
     await authorizedWorker(claims);
-    const description = await describeRepository(worker.full_name, sources, policy.modelFetcher);
+    const emptyBranch = Array.isArray(sources) && sources.length === 0 && !(progress.scan?.total > 0)
+      && await revisionHasEmptyTree(worker, revision, token, abort.signal);
+    let descriptionUsage;
+    if (emptyBranch) {
+      progress = emptyBranchProgress(progress);
+    } else {
+      progress = indexStage(progress, 'summarizing', 'Index saved. Generating the repository description.');
+      await lock.query(`UPDATE ${table} SET progress=$4,updated_at=now() WHERE tenant_id=$1 AND repository_id=$2 AND id=$3 AND status='running'`, [worker.organization_id, worker.repository_id, row.id, progress]);
+      const description = await describeRepository(worker.full_name, sources, policy.modelFetcher);
+      progress.summary = description.summary;
+      descriptionUsage = description.usage;
+      progress = indexStage(progress, 'completed', `Index ready: ${progress.chunks} chunks saved.`);
+    }
     if (abort.signal.aborted) throw new Error('Index cancelled');
-    progress.summary = description.summary;
-    progress = indexStage(progress, 'completed', `Index ready: ${progress.chunks} chunks saved.`);
-    await policy.indexUsage({ organization: worker.organization_id, user: row.subject, repository: worker.repository_id, operation: row.id }, result.events, result.report.chunks, description.usage, host);
+    await policy.indexUsage({ organization: worker.organization_id, user: row.subject, repository: worker.repository_id, operation: row.id }, result.events, result.report.chunks, descriptionUsage, host);
     await lock.query(`UPDATE ${table} SET status='completed',progress=$4,updated_at=now() WHERE tenant_id=$1 AND repository_id=$2 AND id=$3 AND status='running'`, [worker.organization_id, worker.repository_id, row.id, progress]);
   } catch {
     if (row) await lock.query(`UPDATE ${table} SET status='failed',progress=progress || jsonb_strip_nulls(jsonb_build_object('stage','failed','error',$4::text,'error_code',$5::text))
@@ -257,7 +281,7 @@ async function settleCompleted() {
 }
 let lastProvision = 0, indexCursor = 0, autoScanning = false;
 const statsRetryAt = new Map<string, number>();
-while (!stopping || active) {
+while (!stopping || active || reviewWorkers.size) {
   try {
     const runtime = (await database().query('SELECT * FROM api_engine_runtime WHERE id')).rows[0];
     if (Date.now() - lastProvision > 15000 && !draining) {
@@ -270,9 +294,20 @@ while (!stopping || active) {
       lastProvision = Date.now();
     }
     healthy = Date.now();
+    const workers = policy.reviewWorkers;
+    if (workers && !draining && runtime.generation === generation && reviewWorkers.size < workers.limit) {
+      const jobs = await queuedReviews('review', workers.limit - reviewWorkers.size, [...reviewWorkers]);
+      for (const job of jobs) {
+        if (draining) break;
+        reviewWorkers.add(job.id);
+        void workers.start(job.id).catch(() => {
+          console.warn(JSON.stringify({ event: 'review.worker_failed', job: job.id }));
+        }).finally(() => reviewWorkers.delete(job.id));
+      }
+    }
     if (!draining && runtime.generation === generation && active < 2) {
-      const job = (await database().query<EngineJob>("SELECT j.* FROM api_engine_job j WHERE j.status='queued' AND NOT j.cancel_requested AND NOT EXISTS(SELECT 1 FROM api_engine_job a WHERE a.organization_id=j.organization_id AND a.repository_id=j.repository_id AND a.status IN ('running','paused')) AND (NOT(j.request ? 'fix_of') OR j.request ? 'byok' OR NOT EXISTS(SELECT 1 FROM api_engine_job f WHERE f.status IN ('running','paused') AND f.request ? 'fix_of' AND NOT(f.request ? 'byok'))) ORDER BY j.created_at LIMIT 1")).rows[0];
-      if (job) void track(() => runReview(job)).catch(() => {});
+      const [job] = await queuedReviews(workers ? 'fix' : 'all', 1);
+      if (job) void track(() => runReviewJob(job, policy, generation, () => draining)).catch(() => {});
       scheduleBackgroundWork({ generation, activeGeneration: runtime.generation, draining, active }, policy.background, track);
       if (!runtime.legacy_draining && active < 2) {
         const workers = (await database().query<Worker>('SELECT * FROM api_repository_worker ORDER BY metadata_due_at')).rows;

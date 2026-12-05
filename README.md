@@ -37,6 +37,11 @@ Workspace owners and admins configure automatic reviews through `/api/review-set
   automatic reviews on recheck and revisit known PRs when an author is removed.
   Completed reports and manually requested reviews remain available.
 
+To close inline findings automatically after a follow-up review verifies the fix,
+grant the GitHub App **Pull requests: write** and **Contents: write**. Existing
+installations must approve any newly requested permissions. The PR worker requests
+a repository-scoped token with both permissions when resolving a verified thread.
+
 For check re-runs, subscribe the GitHub App to **Check run** events and grant
 **Checks: write**. Each re-run creates a separate check and reuses a matching review
 or schedules an eligible attempt within the review budget.

@@ -60,3 +60,38 @@ test('concurrent merges, redelivery and a manual refresh share one repository de
     await pool.end();
   }
 });
+
+test("merged PRs stay merged across delayed webhook deliveries and all recorded revisions", { skip: !process.env.INKSPECT_DEPLOY_TEST_DATABASE_URL }, async () => {
+  const { parsePullEvent } = await import("../../src/pull-request-events");
+  const { withPullStates } = await import("../../src/review-pull-state");
+  const { pools } = await import("../../src/database");
+  const schema = "pr_history_" + randomUUID().replaceAll("-","");
+  const pool = new Pool({ connectionString: process.env.INKSPECT_DEPLOY_TEST_DATABASE_URL, options: "-c search_path=" + schema });
+  pools.set("app", pool);
+  try {
+    await pool.query("CREATE SCHEMA " + schema);
+    await pool.query(await readFile(new URL("../../migrations/014_review_pull_state.sql", import.meta.url), "utf8"));
+    await pool.query(`CREATE TABLE "githubConnection"(id text,"organizationId" text,"installationId" text,repositories jsonb);
+      CREATE TABLE "githubRepositoryClaim"("organizationId" text,"repositoryId" text);
+      CREATE TABLE api_review_settings(organization_id text,automatic boolean);
+      INSERT INTO api_review_settings VALUES('org',false);
+      INSERT INTO "githubConnection" VALUES('c','org','7','[{"id":17,"fullName":"org/repo"}]');
+      INSERT INTO "githubRepositoryClaim" VALUES('org','17')`);
+    const scope = { organization_id:"org",repository_id:"17",connection_id:"c",installation_id:"7" };
+    const reviews = [1,2].map(id => ({ id, snapshot:{url:"https://github.com/org/repo/pull/9"} }));
+    assert.deepEqual(await withPullStates(scope, reviews), reviews);
+    assert.equal((await pool.query("SELECT count(*)::int n FROM api_review_pull_state WHERE next_check_at IS NOT NULL")).rows[0].n, 1);
+    const event = (state: string, merged: boolean, at: string) => parsePullEvent("pull_request", {
+      repository:{id:17,full_name:"org/repo",default_branch:"main"},installation:{id:7},number:9,action:state === "closed" ? "closed" : "reopened",
+      pull_request:{number:9,state,merged,updated_at:at,base:{ref:"release",repo:{id:17}}}
+    })!;
+    await enqueuePullEvent(event("closed",true,"2026-11-28T01:00:00Z"),pool);
+    await enqueuePullEvent(event("open",false,"2026-11-27T01:00:00Z"),pool);
+    assert.deepEqual(await withPullStates(scope,reviews),reviews.map(row=>({...row,pull_state:"merged"})));
+    assert.deepEqual(await withPullStates({...scope,organization_id:"other"},reviews),reviews);
+  } finally {
+    pools.delete("app");
+    await pool.query("DROP SCHEMA IF EXISTS " + schema + " CASCADE");
+    await pool.end();
+  }
+});

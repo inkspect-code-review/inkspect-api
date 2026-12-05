@@ -1,10 +1,13 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { randomUUID } from 'node:crypto';
-import { diagramDirection } from "./review-settings";
+import { reviewPresentationSettings } from "./review-settings";
 import { database } from "./database";
-import { authorizedWorker, authorizedStoredWorker, loadJob, legacyJobs, present, presentLegacy, type EngineJob } from "./engine-store";
+import { authorizedWorker, authorizedStoredWorker, loadJob, legacyJobs, storedHistoryPage, present, presentLegacy, type EngineJob } from "./engine-store";
 import { verifyRequest, validateReview, jobID, schemaName, type HostConfig } from "./engine-contract";
 import { ReviewError } from "@inkspect/core/lib/review-access";
+import { githubPullState, readPullPreview, readReviewedCode } from "@inkspect/core/lib/review-pull";
+import { savePullState, withPullStates } from "./review-pull-state";
+import { reviewHistoryCursor, reviewHistoryPageSize } from "@inkspect/core/lib/review-history";
 import { requestIdentity } from "@inkspect/core/lib/review-identity";
 import type { EngineHttpPolicy } from "./engine-http-policy";
 import { PullGitHub } from "./pull-request-github";
@@ -15,7 +18,11 @@ import { chatIndexRequirement } from "./chat-index-state";
 
 export function createEngineHandler(host: HostConfig, ready: () => object | null, track: <T>(work: () => Promise<T>) => Promise<T>,
   policy: EngineHttpPolicy, dependencies = { runRust }) {
-  const reviewHost = policy.reviewBudgetNanoUsd === undefined ? host : { ...host, budget_nano_usd: policy.reviewBudgetNanoUsd };
+  const reviewHost = {
+    ...host,
+    budget_nano_usd: policy.reviewBudgetNanoUsd ?? host.budget_nano_usd,
+    model_max_output_tokens: policy.reviewMaxOutputTokens?.(host.model_id) ?? host.model_max_output_tokens,
+  };
   return async (req: IncomingMessage, res: ServerResponse) => {
     const json = (value: unknown, status = 200) => { res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(value)); };
     try {
@@ -36,6 +43,32 @@ export function createEngineHandler(host: HostConfig, ready: () => object | null
           if (mode === 'context') await policy.chatAccess(claims, body.message_id);
           return json(await reader.read(claims, mode, body, host, signal));
         });
+      }
+      const preview = /^\/jobs\/(J-[a-f0-9]{32})\/(pull-request|code)$/.exec(url.pathname);
+      if (preview && req.method === "GET") {
+        const worker = await authorizedWorker(claims);
+        const job = await loadJob(worker, preview[1]);
+        const snapshot = job?.snapshot ?? (await legacyJobs(worker, preview[1]))[0]?.snapshot;
+        const number = Number(snapshot?.url?.match(/\/pull\/([1-9]\d*)\/?$/)?.[1]);
+        if (!Number.isSafeInteger(number) || !snapshot || job?.request.fix_of) throw new ReviewError(404, "Review pull request unavailable.");
+        const code = preview[2] === "code";
+        const gh = await PullGitHub.reader(worker, number, signal, code, !code);
+        const read = (path: string) => gh.request(path);
+        if (code) {
+          const comparison = await readReviewedCode(worker.full_name, snapshot.base, snapshot.head, read);
+          await authorizedWorker(claims);
+          return json(comparison);
+        }
+        const pr = await read(`${gh.root}/pulls/${number}`);
+        const { rows: [threads] } = await database().query<{resolved_threads:Record<string,string>}>(`SELECT resolved_threads
+          FROM api_pull_request_workflow WHERE organization_id=$1 AND repository_id=$2 AND connection_id=$3 AND installation_id=$4 AND number=$5`,
+          [worker.organization_id,worker.repository_id,worker.connection_id,worker.installation_id,number]);
+        const result = await readPullPreview(worker.full_name, number, worker.repository_id, read, pr,
+          new Set(Object.values(threads?.resolved_threads ?? {})));
+        await authorizedWorker(claims);
+        const state = githubPullState(pr);
+        if (state && pr.updated_at) await savePullState(database(), worker, number, state, pr.updated_at);
+        return json(result);
       }
       const storedOperation = (req.method === 'GET' && (url.pathname === '/github/repositories' || url.pathname === '/jobs' || url.pathname.startsWith('/jobs/'))
         && !url.searchParams.has('check_pull'))
@@ -118,7 +151,7 @@ export function createEngineHandler(host: HostConfig, ready: () => object | null
         try {
           await tx.query('BEGIN');
           await tx.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))', [`engine-admit:${identity}`]);
-          const jobHost = { ...(body.byok ? host : reviewHost), diagram_direction: await diagramDirection(claims.tenant, tx) };
+          const jobHost = { ...(body.byok ? host : reviewHost), ...await reviewPresentationSettings(claims.tenant, tx) };
           await tx.query(`INSERT INTO api_engine_job(id,request_id,organization_id,repository_id,connection_id,installation_id,subject,request,snapshot,host_config)
             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT(request_id) DO NOTHING`,
           [id, identity, claims.tenant, worker.repository_id, claims.connection, claims.installation, claims.subject, body, snapshot, jobHost]);
@@ -128,8 +161,13 @@ export function createEngineHandler(host: HostConfig, ready: () => object | null
         return json(present((await loadJob(worker, id))!), 202);
       }
       if (url.pathname === '/jobs' && req.method === 'GET') {
-        const rows = (await database().query<EngineJob>(`SELECT * FROM api_engine_job WHERE organization_id=$1 AND repository_id=$2 AND connection_id=$3 AND installation_id=$4 AND NOT (request ? 'fix_of') ORDER BY created_at DESC LIMIT 30`, [claims.tenant, worker.repository_id, claims.connection, claims.installation])).rows;
-        return json({ reviews: [...rows.map(present), ...(await legacyJobs(worker)).map(presentLegacy)].sort((a, b) => new Date(b.job.created_at).getTime() - new Date(a.job.created_at).getTime()).slice(0, 30) });
+        const paged = url.searchParams.get('paged') === '1';
+        let before;
+        try { before = paged ? reviewHistoryCursor(url.searchParams.get('before')) : null; }
+        catch { throw new ReviewError(400, 'Invalid review history cursor.'); }
+        const limit = paged ? reviewHistoryPageSize + 1 : 30;
+        const rows = await storedHistoryPage(worker, before, limit);
+        return json({ reviews: paged ? await withPullStates(worker, rows) : rows });
       }
       const match = /^\/jobs\/(J-[a-f0-9]{32})(?:\/(report|cancel|activity))?$/.exec(url.pathname);
       if (match) {
@@ -146,7 +184,10 @@ export function createEngineHandler(host: HostConfig, ready: () => object | null
           return json(job ? present((await loadJob(worker, id))!) : presentLegacy((await legacyJobs(worker, id))[0]));
         }
         if (req.method !== 'GET') throw new ReviewError(405, 'Method not allowed.');
-        if (!action) return json(job ? present(job) : presentLegacy(old));
+        if (!action) {
+          const row = job ? present(job) : presentLegacy(old);
+          return json(url.searchParams.has("history") ? (await withPullStates(worker, [row]))[0] : row);
+        }
         if (action === 'activity') {
           const after = Number(url.searchParams.get('after') || 0);
           if (!Number.isSafeInteger(after) || after < 0) throw new ReviewError(400, 'Invalid cursor.');

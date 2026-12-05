@@ -28,7 +28,7 @@ export async function loadJob(worker: Worker, id: string): Promise<EngineJob | u
   return (await database().query<EngineJob>('SELECT * FROM api_engine_job WHERE id=$1 AND organization_id=$2 AND repository_id=$3 AND connection_id=$4 AND installation_id=$5',
     [id, worker.organization_id, worker.repository_id, worker.connection_id, worker.installation_id])).rows[0];
 }
-export async function legacyJobs(worker: Worker, id?: string) {
+export async function legacyJobs(worker: Worker, id?: string, before?: { createdAt: string; id: string } | null, limit = 30) {
   const pool = database(worker.queue_database), schema = schemaName(worker.queue_schema);
   if (!(await pool.query('SELECT to_regclass($1) AS name', [`${worker.queue_schema}.jobs`])).rows[0].name) return [];
   return (await pool.query(`SELECT j.id,j.status,j.attempts,j.cancel_requested,j.error_code,j.created_at,j.request AS snapshot,
@@ -36,8 +36,9 @@ export async function legacyJobs(worker: Worker, id?: string) {
       'input_tokens',u.body->'input_tokens','output_tokens',u.body->'output_tokens','total_tokens',u.body->'charged_tokens','calls',u.body->'calls') END AS billing_usage
     FROM ${schema}.jobs j LEFT JOIN ${schema}.usage u ON u.tenant_id=j.tenant_id AND u.run_id=j.id
     WHERE j.tenant_id=$1 AND j.scope->>'repository_id'=$2 AND j.request->>'connection_id'=$3 AND j.request->>'installation_id'=$4
-    ${id ? 'AND j.id=$5' : ''} ORDER BY j.created_at DESC LIMIT 30`,
-  [worker.organization_id, worker.repository_id, worker.connection_id, String(worker.installation_id), ...(id ? [id] : [])])).rows;
+    ${id ? 'AND j.id=$5' : before ? "AND (date_trunc('milliseconds',j.created_at AT TIME ZONE 'UTC'),j.id) < (($5::timestamptz AT TIME ZONE 'UTC'),$6)" : ''}
+    ORDER BY date_trunc('milliseconds',j.created_at AT TIME ZONE 'UTC') DESC,j.id DESC LIMIT $${id ? 6 : before ? 7 : 5}`,
+  [worker.organization_id, worker.repository_id, worker.connection_id, String(worker.installation_id), ...(id ? [id] : before ? [before.createdAt, before.id] : []), limit])).rows;
 }
 export function presentLegacy(row: any) {
   const { snapshot, billing_usage, ...job } = row;
@@ -45,4 +46,16 @@ export function presentLegacy(row: any) {
 }
 export async function event(id: string, kind: string) {
   await database().query('INSERT INTO api_engine_event(job_id,event) VALUES($1,$2)', [id, { kind, at: new Date().toISOString() }]);
+}
+
+export async function storedHistoryPage(worker: Worker, before: { createdAt: string; id: string } | null, limit: number) {
+  const rows = (await database().query<EngineJob>(`SELECT id,status,cancel_requested,created_at,error_code,snapshot,billing_usage FROM api_engine_job
+    WHERE organization_id=$1 AND repository_id=$2 AND connection_id=$3 AND installation_id=$4 AND NOT (request ? 'fix_of')
+    ${before ? "AND (date_trunc('milliseconds',created_at AT TIME ZONE 'UTC'),id) < (($5::timestamptz AT TIME ZONE 'UTC'),$6)" : ''}
+    ORDER BY date_trunc('milliseconds',created_at AT TIME ZONE 'UTC') DESC,id DESC LIMIT $${before ? 7 : 5}`,
+    [worker.organization_id, worker.repository_id, worker.connection_id, worker.installation_id, ...(before ? [before.createdAt, before.id] : []), limit])).rows;
+  const old = await legacyJobs(worker, undefined, before, limit);
+  const byId = new Map([...old.map(presentLegacy), ...rows.map(present)].map(row => [row.job.id, row]));
+  return [...byId.values()].sort((a, b) => new Date(b.job.created_at).getTime() - new Date(a.job.created_at).getTime()
+    || b.job.id.localeCompare(a.job.id)).slice(0, limit);
 }

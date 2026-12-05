@@ -36,6 +36,23 @@ try{
  const cookie=verify.headers.getSetCookie().map(v=>v.split(';')[0]).join('; ');assert.ok(cookie);
  const server=start(['dist/server.mjs']);await ready(server,'http://127.0.0.1:3003/ready');
  const request=(path:string,body?:object)=>fetch('http://127.0.0.1:3003'+path,{headers:{cookie,origin,'content-type':'application/json'},...(body?{method:'POST',body:JSON.stringify(body)}:{})});
+ const knowledge = '/api/knowledge?organizationId='+encodeURIComponent(org);
+ const createRule = async (body:object) => {
+   const response=await request(knowledge,body);
+   assert.equal(response.status,201); return (await response.json()).document;
+ };
+ const editRule = (id:string,body:object) => fetch('http://127.0.0.1:3003'+knowledge+'&documentId='+encodeURIComponent(id),
+   {method:'PATCH',headers:{cookie,origin,'content-type':'application/json'},body:JSON.stringify(body)});
+ const ordinary=await createRule({title:'Refunds',content:'Check idempotency keys.'});
+ assert.equal(ordinary.alwaysInclude,false);
+ const pinned=await createRule({title:'Release policy',content:'Preserve rollback.',alwaysInclude:true});
+ const legacyEdit=await editRule(pinned.id,{title:pinned.title,content:'Preserve rollback compatibility.'});
+ assert.equal(legacyEdit.status,200);assert.equal((await legacyEdit.json()).document.alwaysInclude,true);
+ const list=await (await request(knowledge)).json();
+ assert.equal(list.documents.find((d:{id:string})=>d.id===pinned.id).alwaysInclude,true);
+ assert.equal((await (await editRule(pinned.id,{title:pinned.title,content:pinned.content,alwaysInclude:false})).json()).document.alwaysInclude,false);
+ const concurrent=await Promise.all(['A','B'].map(title=>request(knowledge,{title,content:'p'.repeat(60_000),alwaysInclude:true})));
+ assert.deepEqual(concurrent.map(r=>r.status).sort(),[201,400]);
  const preferences = '/api/account/notifications', devices = '/api/account/devices';
  assert.equal((await fetch('http://127.0.0.1:3003'+preferences)).status,401);
  assert.deepEqual(await (await request(preferences)).json(),{product:true,transactional:true});
@@ -61,6 +78,10 @@ try{
  const reviewSettingsPath='/api/review-settings?organizationId='+org;
  assert.deepEqual((await (await request(reviewSettingsPath)).json()).ignored_authors,[]);
  assert.equal((await (await request(reviewSettingsPath)).json()).check_threshold,'P0');
+ assert.equal((await (await request(reviewSettingsPath)).json()).review_language,'english');
+ const languageResponse=await request(reviewSettingsPath,{review_language:'pull_request'});
+ assert.equal(languageResponse.status,200);
+ assert.equal((await (await request(reviewSettingsPath)).json()).review_language,'pull_request');
  const thresholdResponse=await request(reviewSettingsPath,{check_threshold:'P2'});
  assert.equal(thresholdResponse.status,200);assert.equal((await thresholdResponse.json()).check_threshold,'P2');
  assert.equal((await (await request(reviewSettingsPath)).json()).check_threshold,'P2');

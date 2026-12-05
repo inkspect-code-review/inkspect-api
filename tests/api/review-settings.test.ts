@@ -1,14 +1,18 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { Auth } from "@inkspect/core/lib/github";
-import { reviewSettings, normalizeIgnoredAuthors, isIgnoredAuthor, type CheckThreshold } from "../../src/review-settings";
+import { reviewSettings, normalizeIgnoredAuthors, isIgnoredAuthor, type CheckThreshold, type ReviewLanguage } from "../../src/review-settings";
 test('automatic review settings require workspace membership, owner/admin, same origin and a boolean', async () => {
   let role = 'member', signedIn = true, enabled = true, autoFix = false, saves = 0;
   const auth = { options: { baseURL: 'http://localhost:3002' }, api: { getSession: async () => signedIn ? { user: { id: 'user' }, session: { activeOrganizationId: 'org' } } : null }, $context: Promise.resolve({ adapter: { findOne: async () => role ? { role } : null } }) } as unknown as Auth;
   let authors: string[] = [];
   let threshold: CheckThreshold = 'P0';
   let direction: 'TD' | 'LR' = 'TD';
-  const services = { diagramDirection: async () => direction, saveDiagramDirection: async (org: string, user: string, value: 'TD' | 'LR') => {
+  let language: ReviewLanguage = 'english';
+  const services = { reviewPresentationSettings: async () => ({ diagram_direction: direction, review_language: language }),
+    saveReviewLanguage: async (org: string, user: string, value: ReviewLanguage) => {
+      assert.equal(org, 'org'); assert.equal(user, 'user'); language = value;
+    }, saveDiagramDirection: async (org: string, user: string, value: 'TD' | 'LR') => {
     assert.equal(org, 'org'); assert.equal(user, 'user'); direction = value;
   }, checkThreshold: async () => threshold, saveCheckThreshold: async (org: string, user: string, value: CheckThreshold) => {
     assert.equal(org, 'org'); assert.equal(user, 'user'); threshold = value;
@@ -66,6 +70,16 @@ test('automatic review settings require workspace membership, owner/admin, same 
     const res = await reviewSettings(listRequest({diagram_direction:value}), auth, services);
     assert.equal(res.status, 200);
     assert.equal((await res.json()).diagram_direction, value);
+  }
+  assert.equal((await (await reviewSettings(request(), auth, services)).json()).review_language, 'english');
+  role = 'member';
+  assert.equal((await reviewSettings(listRequest({ review_language: 'pull_request' }), auth, services)).status, 403);
+  role = 'admin';
+  assert.equal((await reviewSettings(listRequest({ review_language: 'tr' }), auth, services)).status, 400);
+  for (const value of ['pull_request', 'english']) {
+    const res = await reviewSettings(listRequest({ review_language: value }), auth, services);
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).review_language, value);
   }
   signedIn = false; assert.equal((await reviewSettings(request(), auth, services)).status, 401);
 });

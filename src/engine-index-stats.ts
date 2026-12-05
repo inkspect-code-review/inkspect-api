@@ -4,7 +4,7 @@ import { schemaName, type HostConfig } from "./engine-contract";
 import { authorizedWorker } from "./engine-store";
 import { repositoryToken } from "./metadata";
 import { runRust } from "./engine-process";
-import { mergeIndexProgress, needsIndexStats } from "./engine-index-progress";
+import { emptyBranchProgress, mergeIndexProgress, needsIndexStats } from "./engine-index-progress";
 import type { Worker } from "./repository-store";
 import type { RepositoryIndex } from "@inkspect/core/lib/repository-types";
 
@@ -40,7 +40,8 @@ export async function backfillIndexStats(worker: Worker, host: HostConfig, servi
       { key: 'progress:indexed', at: new Date(row.updated_at).toISOString(), message: `Index saved: ${row.progress.chunks} chunks.` },
       { key: 'progress:stats', at: new Date().toISOString(), message: `File counts refreshed: ${result.report.scan.read} read, ${result.report.scan.total} found, ${result.report.scan.skipped} skipped.` },
     ];
-    const progress = mergeIndexProgress(row.progress, { scan: result.report.scan, logs });
+    let progress = mergeIndexProgress(row.progress, { scan: result.report.scan, logs });
+    if (row.status === 'completed' && result.report.scan.total === 0 && progress.chunks === 0) progress = emptyBranchProgress(progress);
     await lock.query(`UPDATE ${table} SET progress=$4,updated_at=clock_timestamp() WHERE tenant_id=$1 AND repository_id=$2 AND id=$3 AND status=$5`,
       [worker.organization_id, worker.repository_id, row.id, progress, row.status]);
   } finally {

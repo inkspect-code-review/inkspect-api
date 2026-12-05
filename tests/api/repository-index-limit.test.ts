@@ -20,3 +20,16 @@ test('a repository limit changes only the size check for that registration', () 
   assert.equal(eligibility({ ...approved, access_error: 'revoked' }, now).allowed, false);
   assert.equal(eligibility({ ...approved, access_verified_at: new Date(now - 900_000) }, now).allowed, false);
 });
+
+test('unlimited repository size still requires a verified registration', () => {
+  const previous = process.env.INKSPECT_UNLIMITED_INDEX_SIZE;
+  process.env.INKSPECT_UNLIMITED_INDEX_SIZE = 'true';
+  try {
+    const worker = { size_bytes: String(20 * 1024 ** 3), index_limit_bytes: String(indexLimit), access_verified_at:new Date() } as Worker;
+    assert.equal(eligibility(worker).allowed, true);
+    assert.equal(eligibility({...worker,access_error:'revoked'}).allowed, false);
+  } finally {
+    if (previous === undefined) delete process.env.INKSPECT_UNLIMITED_INDEX_SIZE;
+    else process.env.INKSPECT_UNLIMITED_INDEX_SIZE=previous;
+  }
+});

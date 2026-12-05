@@ -57,7 +57,7 @@ export function selfHostedEngineWorkerPolicy(pool: Pool): EngineWorkerPolicy {
     async checked(job) { await pool.query('UPDATE workspace_review_execution SET last_checked_at=now() WHERE request_id=$1 AND job_id=$2', [job.request_id, job.id]); },
     async indexUsage(scope, events, chunks, description, host) {
       await retrieval(events, host, scope);
-      await recordProviderUsage(pool, { ...scope, operation: `summary:${scope.operation}` }, 'embedding', { complete: description.chargedNanoUSD !== undefined,
+      if (description) await recordProviderUsage(pool, { ...scope, operation: `summary:${scope.operation}` }, 'embedding', { complete: description.chargedNanoUSD !== undefined,
         provider: 'bedrock', model: description.model, provider_cost_nano_usd: description.chargedNanoUSD,
         input_tokens: description.inputTokens, output_tokens: description.outputTokens, total_tokens: description.totalTokens,
         cached_input_tokens: description.cacheReadInputTokens, cache_write_input_tokens: description.cacheWriteInputTokens, calls: 1, duration_ms: description.durationMs });
