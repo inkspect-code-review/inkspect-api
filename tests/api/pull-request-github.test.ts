@@ -204,6 +204,15 @@ test('GitHub review anchors cover the entire engine range or leave it in the sum
   }
 });
 
+test('single-line prose uses an unambiguous adjacent edit in the same hunk; patches keep their exact range', () => {
+  const lines = patchRightLines('@@ -35,3 +35,3 @@\n before\n-old\n+new\n \n@@ -50,3 +50,3 @@\n+left\n \n+right');
+  assert.deepEqual(findingAnchor(lines, { start_line: 37 }), { line: 36, side: 'RIGHT' });
+  assert.equal(findingAnchor(lines, { start_line: 51 }), undefined);
+  assert.deepEqual(findingAnchor(lines, { start_line: 37 }, true), { line: 37, side: 'RIGHT' });
+  assert.deepEqual(findingAnchor(lines, { start_line: 36, end_line: 37 }, true),
+    { start_line: 36, start_side: 'RIGHT', line: 37, side: 'RIGHT' });
+});
+
 test('resolution retries across reviews reuse the original app reply without editing or posting again', async () => {
   const requests: string[] = [];
   const parent = 29;

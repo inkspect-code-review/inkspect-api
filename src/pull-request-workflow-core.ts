@@ -26,7 +26,7 @@ const ignoreDocs = '[how `.inkspectignore` works](https://inkspect.si/inkspectig
 export type ReviewNote = { author: string; body: string };
 // notes: participant requests for the next admission, frozen while admitting.
 // published: the completed job whose report is already on the pull request.
-export type WorkflowState = { head?: string; base?: string; index?: string; indexHead?: string; job?: string; rerun?: string; stopped?: boolean;
+export type WorkflowState = { round?: number; head?: string; base?: string; index?: string; indexHead?: string; job?: string; rerun?: string; stopped?: boolean;
   check?: ReviewCheck; eyes?: boolean; summary?: Delivery; progress?: Delivery; findings?: Record<string, Delivery & { continued?: number }>; error?: string;
   resolutions?: Record<string, ResolutionDelivery>; resolutionJob?: string; reportJob?: string;
   lastCheckDelivery?: string; reuseCheck?: boolean; notes?: ReviewNote[]; admitting?: boolean; published?: string };
@@ -113,7 +113,14 @@ export async function advancePull(row: Workflow, worker: Binding, github: PullGi
     }
     return null;
   }
-  const marker = `<!-- inkspect:pr:${row.id} -->`;
+  const roundTitle = () => s.round ? `Review round ${s.round} · \`${s.head!.slice(0, 7)}\`` : '';
+  const roundBody = (body: string) => s.round ? `**${roundTitle()}**\n\n${body}` : body;
+  const roundMarker = (kind: 'pr' | 'progress') => {
+    const marker = `<!-- inkspect:${kind}:${row.id} -->`;
+    // Keep the first marker for report-history readers. The complete marker
+    // distinguishes retries of this round from comments on earlier revisions.
+    return s.round ? `${marker}\n<!-- inkspect:round:${s.round}:${s.head} -->` : marker;
+  };
   const guard = async () => {
     await guardBinding();
     const live = await github.snapshot();
@@ -121,6 +128,8 @@ export async function advancePull(row: Workflow, worker: Binding, github: PullGi
     if (live.head !== current.head || live.base !== current.base || live.baseRef !== current.baseRef || live.open !== current.open || live.draft !== current.draft) throw new Error('Pull request changed');
   };
   const publishSummary = async (body: string, reportJob?: string) => {
+    const marker = roundMarker('pr');
+    body = roundBody(body);
     s.summary ??= {};
     const receipt = s.summary;
     const saveSummary = async () => {
@@ -133,7 +142,7 @@ export async function advancePull(row: Workflow, worker: Binding, github: PullGi
   const publish = async (body: string) => {
     if (!s.reportJob) return publishSummary(body);
     s.progress ??= {};
-    await github.deliver(s.progress, `<!-- inkspect:progress:${row.id} -->`, body, 'issue', save, guard);
+    await github.deliver(s.progress, roundMarker('progress'), roundBody(body), 'issue', save, guard);
   };
   const completedNotice = () => `Review complete. [View the updated report](https://github.com/${worker.full_name}/pull/${row.number}#issuecomment-${s.summary!.id}).`;
   if (!current.open || current.draft) {
@@ -175,6 +184,15 @@ export async function advancePull(row: Workflow, worker: Binding, github: PullGi
       const old = await send(`/jobs/${s.job}`) as ReviewJob;
       if (!terminal(old.job.status)) await send(`/jobs/${s.job}/cancel`, 'POST', {});
       await services.reviewLifecycle.settle(row.organization_id, old);
+    }
+    if (s.head !== current.head) {
+      if (s.head && !s.published && (s.reportJob ? s.progress?.id : s.summary?.id)) {
+        await publish(`Review superseded by commit \`${current.head}\`.`);
+      }
+      s.round = s.head ? (s.round ?? 1) + 1 : 1;
+      delete s.summary;
+      delete s.progress;
+      delete s.reportJob;
     }
     // Notes that have not reached a review yet apply to the new commit's review.
     s.head = current.head; s.base = current.base; delete s.job; delete s.rerun; delete s.index; s.findings = {}; delete s.error;
@@ -234,7 +252,7 @@ export async function advancePull(row: Workflow, worker: Binding, github: PullGi
     };
     if (message.intent === 'explain') {
       const explanation = parent?.body?.replace(/^<!--[^\n]*-->\n/, '');
-      await reply(explanation || `I review new pushes and keep the first comment up to date. Comment \`${reviewCommand}\` to request another review. Include @${appLogin()} when addressing me in a finding thread.`);
+      await reply(explanation || `I post a review round for each new PR head. Comment \`${reviewCommand}\` to request another review. Include @${appLogin()} when addressing me in a finding thread.`);
       message.state.done = true; await saveMessage(message); continue;
     }
     if (!message.state.eyes) {
@@ -268,12 +286,12 @@ export async function advancePull(row: Workflow, worker: Binding, github: PullGi
       const labels = job.job.status === 'completed' ? publicationLabels((await completedReport(job.job.id)).report) : undefined;
       const commentURL = `https://github.com/${worker.full_name}/pull/${row.number}#issuecomment-${s.summary!.id}`;
       await reply(labels ? labels.followup.replace(/\{(link|revision)\}/g, (_, key) =>
-        key === 'link' ? `[${labels.first_comment}](${commentURL})` : '`' + s.head + '`') : `The follow-up review of \`${s.head}\` ${job.job.status === 'completed' ? 'is complete' : 'could not complete'}. The [first comment](https://github.com/${worker.full_name}/pull/${row.number}#issuecomment-${s.summary!.id}) contains the latest result.`);
+        key === 'link' ? `[${roundTitle() || labels.first_comment}](${commentURL})` : '`' + s.head + '`') : `The follow-up review of \`${s.head}\` ${job.job.status === 'completed' ? 'is complete' : 'could not complete'}. The [review comment](https://github.com/${worker.full_name}/pull/${row.number}#issuecomment-${s.summary!.id}) contains the latest result.`);
       message.state.done = true; await saveMessage(message);
     } else if (note) {
-      await reply(`I’m reviewing \`${s.head}\` again with your note added to the review context. I’ll update this reply and the first comment when the review finishes.`);
+      await reply(`I’m reviewing \`${s.head}\` again with your note added to the review context. I’ll update this reply and the review comment when the review finishes.`);
     } else {
-      await reply(`I’m checking the latest commit, \`${s.head}\`. New pushes also trigger a review automatically. I’ll update this reply and the first comment when the review finishes.`);
+      await reply(`I’m checking the latest commit, \`${s.head}\`. New pushes also trigger a review automatically. I’ll update this reply and the review comment when the review finishes.`);
     }
   }
 
@@ -384,7 +402,8 @@ export async function advancePull(row: Workflow, worker: Binding, github: PullGi
     const deliveries = s.findings ??= {};
     const lines = await github.changedLines();
     const inline = result.report.findings.flatMap(finding => {
-      const anchor = findingAnchor(lines.get(finding.location.path), finding.location);
+      const body = result.report.presentation?.github_findings?.[finding.id] ?? '';
+      const anchor = findingAnchor(lines.get(finding.location.path), finding.location, /^`{3,}suggestion\s*$/m.test(body));
       return anchor ? [{ finding, anchor }] : [];
     });
     const pending = inline.filter(({ finding }) => !deliveries[finding.id]);
@@ -393,9 +412,10 @@ export async function advancePull(row: Workflow, worker: Binding, github: PullGi
       (job.snapshot as { base_ref?: string }).base_ref === current.baseRef && !!current.baseRef;
     const threads = pending.length || resolving ? await github.findingThreads(row.id, resolving) : [];
     const usedThreads = new Set(Object.values(deliveries).map(delivery => delivery.continued));
-    for (const { finding } of inline) {
+    for (const { finding, anchor } of inline) {
       if (!deliveries[finding.id]) {
-        const prior = originalThread(threads.filter(thread => !usedThreads.has(thread.id)), job.job.id, finding, findingBody(result.report, finding.id));
+        const prior = originalThread(threads.filter(thread => !usedThreads.has(thread.id)), job.job.id,
+          { id: finding.id, location: { path: finding.location.path, start_line: anchor.start_line ?? anchor.line } }, findingBody(result.report, finding.id));
         if (prior) usedThreads.add(prior.id);
         deliveries[finding.id] = prior ? { continued: prior.id } : {};
       }
@@ -454,7 +474,7 @@ export async function advancePull(row: Workflow, worker: Binding, github: PullGi
       return 10_000;
     }
   }
-  await publish(`## Inkspect · ${job.job.status === 'paused' ? services.pausedLabel : job.job.status === 'queued' ? 'Review queued' : 'Review in progress'}\n\nCommit \`${s.head}\`.\n\n${s.reportJob ? 'The first comment will contain the updated report.' : 'The final report will replace this message.'}`);
+  await publish(`## Inkspect · ${job.job.status === 'paused' ? services.pausedLabel : job.job.status === 'queued' ? 'Review queued' : 'Review in progress'}\n\nCommit \`${s.head}\`.\n\n${s.reportJob ? 'The review comment for this commit will contain the updated report.' : 'The final report will replace this message.'}`);
   return 10_000;
 }
 

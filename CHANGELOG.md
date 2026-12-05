@@ -6,6 +6,8 @@ as appropriate. The package's `0.1.0` version is not a claim of a tagged release
 
 ## Unreleased
 
+- 2026-12-05 — Give each reviewed PR head a numbered GitHub comment from queueing through completion. Anchor single-line prose on an adjacent changed line when its reported coordinate is blank context and the edit is unambiguous.
+
 - 2026-12-05 — Allow worker hosts to pass optional error reporting settings to the Rust subprocess.
 
 - 2026-12-05 — Synchronize resolved and reopened GitHub finding threads for existing and new pull request reviews.

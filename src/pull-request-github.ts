@@ -291,23 +291,47 @@ export class PullGitHub {
   }
 }
 
+class PatchLines extends Set<number> {
+  // An unchanged blank line can be adjacent to a single changed line in its
+  // hunk. Otherwise a prose finding at that coordinate belongs in the report.
+  readonly blankContext = new Map<number, number | undefined>();
+}
+
 export function patchRightLines(patch: string) {
-  const lines = new Set<number>(); let right = 0; let inHunk = false;
+  const lines = new PatchLines();
+  let right = 0;
+  const additions = new Set<number>();
+  const blanks: number[] = [];
+  function finishHunk() {
+    for (const blank of blanks) {
+      const adjacent = [blank - 1, blank + 1].filter(n => additions.has(n));
+      lines.blankContext.set(blank, adjacent.length === 1 ? adjacent[0] : undefined);
+    }
+    additions.clear();
+    blanks.length = 0;
+  }
   for (const line of patch.split('\n')) {
     const hunk = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
-    if (hunk) { right = Number(hunk[1]); inHunk = true; continue; }
-    if (!inHunk || line.startsWith('\\') || line.startsWith('-')) continue;
-    if (line.startsWith('+') || line.startsWith(' ')) { lines.add(right); right++; }
+    if (hunk) { finishHunk(); right = Number(hunk[1]); continue; }
+    if (right < 1 || !(line.startsWith('+') || line.startsWith(' '))) continue;
+    if (line.startsWith('+') && line.slice(1).trim()) additions.add(right);
+    if (line.startsWith(' ') && !line.trim()) blanks.push(right);
+    lines.add(right++);
   }
+  finishHunk();
   return lines;
 }
 
 // GitHub anchors single-line comments with line, and multiline comments with
 // both ends on the same side of the diff. Keep unanchorable ranges in the summary.
-export function findingAnchor(lines: Set<number> | undefined, location: { start_line: number; end_line?: number }) {
+export function findingAnchor(lines: Set<number> | undefined, location: { start_line: number; end_line?: number }, hasPatch = false) {
   const start = location.start_line;
   const end = location.end_line ?? start;
   if (!lines || !Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 1 || end < start || end - start >= lines.size) return;
   for (let line = start; line <= end; line++) if (!lines.has(line)) return;
+  if (!hasPatch && start === end && lines instanceof PatchLines && lines.blankContext.has(start)) {
+    const adjacent = lines.blankContext.get(start);
+    return adjacent === undefined ? undefined : { line: adjacent, side: 'RIGHT' };
+  }
   return start === end ? { line: end, side: 'RIGHT' } : { start_line: start, start_side: 'RIGHT', line: end, side: 'RIGHT' };
 }

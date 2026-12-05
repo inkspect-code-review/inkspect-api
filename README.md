@@ -29,6 +29,8 @@ node --env-file=.env.local dist/engine-admin.mjs activate GENERATION http://127.
 
 ## Automatic reviews
 
+Each new PR head starts a numbered review round. Its GitHub comment shows the commit and is updated with progress and the final report. Earlier rounds remain in the conversation.
+
 Workspace owners and admins configure automatic reviews through `/api/review-settings`.
 
 - `check_threshold` sets the lowest severity that fails a new check (P0–P3, default P0).
