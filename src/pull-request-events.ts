@@ -1,10 +1,12 @@
 import { randomUUID } from 'node:crypto';
+import { githubPullState, type PullState } from "@inkspect/core/lib/review-pull";
+import { savePullState } from "./review-pull-state";
 import { database } from "./database";
 import { unified } from 'unified';
 import remarkParse from 'remark-parse';
 
 const positive = (v: unknown): v is number => Number.isSafeInteger(v) && Number(v) > 0;
-export type PullEvent = { installation: number; repository: number; fullName: string; number: number; mergedAt?: string;
+export type PullEvent = { installation: number; repository: number; fullName: string; number: number; mergedAt?: string; pullState?: { value: PullState; at: string };
   message?: { id: number; kind: 'issue' | 'inline'; sender: string; intent: 'review' | 'explain'; replyTo?: number; note?: string } };
 
 // Notes stay well inside the engine's 2000-byte review-note bound.
@@ -102,7 +104,10 @@ export function parsePullEvent(event: string, data: any): PullEvent | null {
     typeof data.repository.default_branch === 'string' && pull.base.ref === data.repository.default_branch &&
     typeof pull.merged_at === 'string' && Number.isFinite(Date.parse(pull.merged_at))
     ? new Date(pull.merged_at).toISOString() : undefined;
-  return { ...(mergedAt ? { mergedAt } : {}), installation: data.installation.id, repository: data.repository.id, fullName: data.repository.full_name, number, message };
+  const state = event === "pull_request" ? githubPullState(pull) : undefined;
+  const at = pull?.updated_at || pull?.merged_at;
+  const pullState = state && typeof at === "string" && Number.isFinite(Date.parse(at)) ? { value: state, at } : undefined;
+  return { ...(pullState ? { pullState } : {}), ...(mergedAt ? { mergedAt } : {}), installation: data.installation.id, repository: data.repository.id, fullName: data.repository.full_name, number, message };
 }
 
 export async function enqueuePullEvent(event: PullEvent, pool = database()) {
@@ -116,6 +121,8 @@ export async function enqueuePullEvent(event: PullEvent, pool = database()) {
         AND EXISTS(SELECT 1 FROM jsonb_array_elements(c.repositories::jsonb) r WHERE r->>'id'=$2 AND lower(r->>'fullName')=lower($3))`,
     [String(event.installation), String(event.repository), event.fullName])).rows[0];
     if (!binding) { await tx.query('COMMIT'); return; }
+    if (event.pullState) await savePullState(tx, { organization_id: binding.organizationId, repository_id: String(event.repository),
+      connection_id: binding.id, installation_id: String(event.installation) }, event.number, event.pullState.value, event.pullState.at);
     if (event.mergedAt) {
       await tx.query(`INSERT INTO api_merge_index_refresh(organization_id,repository_id,connection_id,installation_id,merged_at,due_at,request_id)
         VALUES($1,$2,$3,$4,$5::timestamptz,$5::timestamptz + interval '1 hour',$6)

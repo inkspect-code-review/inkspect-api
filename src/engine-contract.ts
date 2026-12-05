@@ -7,6 +7,8 @@ import { modelUsage } from "./engine-model-usage";
 import { FIX_NO_SAFE_REPAIR, FIX_VERIFICATION_FAILED } from "./engine-fix-verification";
 
 export type HostConfig = {
+  progress_based_timeout?: boolean;
+  allow_review_overage?: boolean;
   review_language?: import("./review-settings").ReviewLanguage;
   model_id: string; model_region: string; model_max_output_tokens: number; timeout_seconds: number;
   input_nano_usd: number; output_nano_usd: number; budget_nano_usd: number;

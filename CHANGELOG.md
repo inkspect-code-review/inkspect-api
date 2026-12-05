@@ -6,9 +6,41 @@ as appropriate. The package's `0.1.0` version is not a claim of a tagged release
 
 ## Unreleased
 
+- 2026-12-05 — Allow worker hosts to pass optional error reporting settings to the Rust subprocess.
+
+- 2026-12-05 — Synchronize resolved and reopened GitHub finding threads for existing and new pull request reviews.
+
+- 2026-12-04 — Skip description generation for empty default-branch trees and recognize previously indexed empty branches.
+
+- 2026-12-04 — Resolve verified PR findings using a dedicated repository-scoped GitHub App token and confirm the resulting thread state.
+
+- 2026-12-03 — Preserve the published pull request report during subsequent reviews and update the progress comment when the pull request closes.
+
+- 2026-12-02 — Supply workspace rules and searchable documents independently of PR titles.
+
+- 2026-12-02 — Include authorized workspace Knowledge Center passages in pull request reviews.
+
+- 2026-12-01 — Allow hosts to disable repository size admission and to time out inactive index and review workers while giving progressing jobs time to finish.
+
+- 2026-11-28 — Use localized report labels when linking inline findings, publishing check results and resolving review threads.
+
+- 2026-11-28 — Store the workspace review language and pass it to new pull request reviews.
+
 - 2026-11-28 — Store the workspace review language and use localized labels when publishing GitHub reviews, checks and thread resolutions.
 
 - 2026-11-28 — Allow a local retrieval transport alongside customer-provided model credentials.
+
+- 2026-11-28 — Persist pull request states from webhooks, hydrate historical PRs, and read reviewed revisions through scoped GitHub access.
+
+- 2026-11-28 — Read older review jobs in bounded pages from current and legacy storage.
+
+- 2026-11-27 — Allow model-specific output limits for pull request review admission.
+
+- 2026-11-27 — Add optional on-demand review workers for parallel pull requests with job ownership and release draining.
+
+- 2026-11-27 — Use the configured worker runner for indexing and context queries, and allow a retrieval-only transport alongside a customer model credential.
+
+- 2026-11-27 — Allow an edition to serve an additional read-only chat index after signed request validation.
 
 - 2026-11-27 — Let review workers update the existing pull request summary with the current stage of a running review.
 

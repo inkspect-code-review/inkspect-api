@@ -36,15 +36,16 @@ export async function installationMetadata(id: string, signal: AbortSignal) {
 export async function repositoryToken(worker: Worker, signal: AbortSignal, contents: boolean | "write" = false, publish = false) {
   return (await repositoryAccess(worker, signal, contents, publish)).token;
 }
-export async function repositoryAccess(worker: Worker, signal: AbortSignal, contents: boolean | "write", publish: boolean | "read", reviewChecks = false) {
+export async function repositoryAccess(worker: Worker, signal: AbortSignal, contents: boolean | "write", publish: boolean | "read", reviewChecks: boolean | "read" = false) {
   if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(worker.full_name)) throw new MetadataFailure('invalid_metadata');
   const jwt = await appToken(String(worker.app_id), worker.private_key_file);
   const install = await github(`/repos/${worker.full_name}/installation`, jwt, signal);
   if (String(install.id) !== String(worker.installation_id) || String(install.app_id) !== String(worker.app_id) || install.suspended_at) throw new MetadataFailure('revoked');
-  const checks = reviewChecks && install.permissions?.checks === 'write';
-  const token = await github(`/app/installations/${worker.installation_id}/access_tokens`, jwt, signal, { repository_ids: [Number(worker.repository_id)], permissions: { metadata: 'read', ...(contents ? { contents: contents === 'write' ? 'write' : 'read' } : {}), ...(publish ? { pull_requests: publish === 'read' ? 'read' : 'write' } : {}), ...(checks ? { checks: 'write' } : {}) } });
+  const checks = reviewChecks === true && install.permissions?.checks === 'write';
+  const readChecks = reviewChecks === 'read' && ['read','write'].includes(install.permissions?.checks);
+  const token = await github(`/app/installations/${worker.installation_id}/access_tokens`, jwt, signal, { repository_ids: [Number(worker.repository_id)], permissions: { metadata: 'read', ...(contents ? { contents: contents === 'write' ? 'write' : 'read' } : {}), ...(publish ? { pull_requests: publish === 'read' ? 'read' : 'write' } : {}), ...(checks ? { checks: 'write' } : readChecks ? { checks: 'read' } : {}) } });
   if (typeof token.token !== 'string' || token.repositories?.length !== 1 || String(token.repositories[0].id) !== worker.repository_id) throw new MetadataFailure('invalid_metadata');
-  return { token: token.token as string, checks, appSlug: typeof install.app_slug === 'string' ? install.app_slug.toLowerCase() : undefined };
+  return { token: token.token as string, checks, contentsWriteGranted: install.permissions?.contents === 'write', appSlug: typeof install.app_slug === 'string' ? install.app_slug.toLowerCase() : undefined };
 }
 export async function fetchMetadata(worker: Worker, signal: AbortSignal) {
   const token = await repositoryToken(worker, signal);
@@ -66,6 +67,14 @@ export async function refreshOne(signal: AbortSignal, fetcher = fetchMetadata) {
     console.error(JSON.stringify({event:'repository.metadata',repository:claimed.repository_id,code}));
   }
   return true;
+}
+
+// A tree containing only symlinks or submodules can also have zero indexable blobs.
+export async function revisionHasEmptyTree(worker: Worker, revision: string, token: string, signal: AbortSignal) {
+  if (!/^[a-f0-9]{40}$/.test(revision)) throw new MetadataFailure('invalid_metadata');
+  const commit = await github(`/repos/${worker.full_name}/git/commits/${revision}`, token, signal);
+  if (commit.sha !== revision || !/^[a-f0-9]{40}$/.test(commit.tree?.sha ?? '')) throw new MetadataFailure('invalid_metadata');
+  return commit.tree.sha === '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 }
 
 // Branch names stay in the query string; the repository identity comes only

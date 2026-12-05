@@ -6,6 +6,8 @@ import type { ProviderCredential } from "./engine-credentials";
 import type { HostConfig } from "./engine-contract";
 
 export interface EngineWorkerPolicy {
+  /** Isolated workers for independent pull requests, tracked through shutdown and release drain. */
+  reviewWorkers?: { limit: number; start: (jobId: string) => Promise<void> };
   modelFetcher?: typeof fetch;
   /** Optional host-owned execution transport; the default executor is unchanged. */
   runRust?: typeof import('./engine-process').runRust;
@@ -20,5 +22,5 @@ export interface EngineWorkerPolicy {
   settle(job: EngineJob): Promise<void>;
   pending(): Promise<EngineJob[]>;
   checked(job: EngineJob): Promise<void>;
-  indexUsage(scope: { organization: string; user: string; repository: string; operation: string }, events: any[], chunks: number, description: AIReply, host: HostConfig): Promise<void>;
+  indexUsage(scope: { organization: string; user: string; repository: string; operation: string }, events: any[], chunks: number, description: AIReply | undefined, host: HostConfig): Promise<void>;
 }

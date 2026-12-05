@@ -10,10 +10,11 @@ export function eligibility(worker: Worker | null, now = Date.now()) {
   const size = worker?.size_bytes != null ? Number(worker.size_bytes) : null;
   const verified = !!worker?.access_verified_at && now - new Date(worker.access_verified_at).getTime() < 15 * 60_000 && !worker.access_error;
   const limit = Number(worker?.index_limit_bytes ?? indexLimit);
-  const support = size !== null && size > limit;
+  const unlimited = process.env.INKSPECT_UNLIMITED_INDEX_SIZE === 'true';
+  const support = !unlimited && size !== null && size > limit;
   return {
     size_bytes: size,
-    limit_bytes: limit,
+    limit_bytes: unlimited ? Number.MAX_SAFE_INTEGER : limit,
     allowed: verified && size !== null && size >= 0 && !support,
     support_required: support,
     reason: support ? `Repositories over ${limit / (1024 * 1024)} MB require support assistance.`
@@ -49,6 +50,7 @@ export async function enqueueIndex(worker: Worker, id: string, subject: string, 
     if (analyze) {
       const previous = (await tx.query<RepositoryIndex & { connection_id: string; installation_id: string }>(`SELECT ${columns},connection_id,installation_id FROM ${table(worker)} WHERE tenant_id=$1 AND repository_id=$2 ORDER BY created_at DESC LIMIT 1`, scope)).rows[0];
       if (!previous?.progress.indexed || !previous.progress.revision || previous.progress.summary || previous.connection_id !== worker.connection_id || String(previous.installation_id) !== String(worker.installation_id)) throw new ReviewError(409, 'An indexed repository without a description is required.');
+      if (previous.progress.stage === 'empty_branch') throw new ReviewError(409, 'The indexed default branch contains no files to describe.');
       progress = { ...previous.progress, analyze_only: true, stage: 'queued', error: undefined, logs: [...previous.progress.logs, { at: new Date().toISOString(), message: 'Analysis queued. Using the existing index.' }] };
     }
     const result = await tx.query<RepositoryIndex>(`INSERT INTO ${table(worker)}(tenant_id,repository_id,id,subject,connection_id,installation_id,status,progress) VALUES($1,$2,$3,$4,$5,$6,'queued',$7) RETURNING ${columns}`, [...scope, id, subject, worker.connection_id, worker.installation_id, JSON.stringify(progress)]);

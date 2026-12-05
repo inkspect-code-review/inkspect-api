@@ -1,3 +1,4 @@
+import { readResolvedThreads } from "./github-thread-states";
 import { repositoryAccess } from "./metadata";
 import type { Worker } from "./repository-store";
 
@@ -36,10 +37,14 @@ const threadQuery = `query FindingThreads($owner: String!, $repo: String!, $numb
 }`;
 
 export class PullGitHub {
-  private constructor(private worker: Worker, private number: number, private token: string, private signal: AbortSignal, readonly checksEnabled: boolean, private appSlug?: string) {}
+  private constructor(private worker: Worker, private number: number, private token: string, private signal: AbortSignal, readonly checksEnabled: boolean, private appSlug?: string, private contentsWriteGranted = false) {}
   static async open(worker: Worker, number: number, signal: AbortSignal, contents: boolean | "write" = false, reviewChecks = false) {
     const access = await repositoryAccess(worker, signal, contents, true, reviewChecks);
-    return new PullGitHub(worker, number, access.token, signal, access.checks, access.appSlug);
+    return new PullGitHub(worker, number, access.token, signal, access.checks, access.appSlug, access.contentsWriteGranted);
+  }
+  static async reader(worker: Worker, number: number, signal: AbortSignal, contents = false, checks = false) {
+    const access = await repositoryAccess(worker, signal, contents, "read", checks ? "read" : false);
+    return new PullGitHub(worker, number, access.token, signal, false, access.appSlug);
   }
   get root() { return `/repos/${this.worker.full_name}`; }
   async request(path: string, method = 'GET', body?: object): Promise<any> {
@@ -131,6 +136,14 @@ export class PullGitHub {
     // Inline comments may identify the installation's bot only by its account.
     return !!this.appSlug && comment.user.login?.toLowerCase() === `${this.appSlug}[bot]`;
   }
+  async resolvedFindingThreads(workflow: string) {
+    if (!this.appSlug) throw new Error('Missing GitHub App identity');
+    return readResolvedThreads(this.worker.full_name, this.number, body => this.githubRequest('/graphql', 'POST', body), root => {
+      if (root.author?.__typename !== 'Bot' || root.author.login.toLowerCase().replace(/\[bot\]$/, '') !== this.appSlug) return;
+      const marker = /^<!-- inkspect:finding:([^:\s]+):([^:\s]+):([^:\s]+) -->\r?\n/.exec(root.body);
+      if (marker?.[1] === workflow) return marker[2] + ':' + marker[3];
+    });
+  }
   async findingThreads(workflow: string, includeOutdated = false): Promise<FindingThread[]> {
     if (includeOutdated) return PullGitHub.readFindingHistory(this.worker, this.number, workflow, this.signal);
     return this.readThreads(workflow, false);
@@ -181,22 +194,19 @@ export class PullGitHub {
       throw error;
     }
   }
+  private resolutionClient?: PullGitHub;
   async resolveFindingThread(nodeId: string): Promise<void | false> {
-    // GitHub can let the installation reply to a thread while reserving
-    // resolution for the author or a collaborator. Check with the same token
-    // that will perform the mutation, not the read-only history client.
-    const access = await this.githubRequest('/graphql', 'POST', {
-      query: 'query ThreadAccess($id: ID!) { node(id: $id) { ... on PullRequestReviewThread { id isResolved viewerCanResolve } } }',
-      variables: { id: nodeId },
-    });
-    const current = access.data?.node;
-    if (access.errors?.length || current?.id !== nodeId) throw new Error('Cannot read finding resolution access');
-    if (current.isResolved === true) return;
-    if (current.viewerCanResolve === false) return false;
-    const result = await this.githubRequest('/graphql', 'POST', {
+    if (!this.contentsWriteGranted) return false;
+    if (!this.resolutionClient) {
+      this.resolutionClient = await PullGitHub.open(this.worker, this.number, this.signal, 'write');
+    }
+    // GitHub can report viewerCanResolve=false for an authorized installation.
+    // Confirm the mutation receipt before recording the resolution.
+    const result = await this.resolutionClient.githubRequest('/graphql', 'POST', {
       query: 'mutation ResolveFinding($thread: ID!) { resolveReviewThread(input: {threadId: $thread}) { thread { id isResolved } } }',
       variables: { thread: nodeId },
     });
+    if (result.errors?.length && result.errors.every((e: { type?: string }) => e.type === 'FORBIDDEN')) return false;
     const thread = result.data?.resolveReviewThread?.thread;
     if (result.errors?.length || thread?.id !== nodeId || thread.isResolved !== true) throw new Error('Cannot confirm finding resolution');
   }

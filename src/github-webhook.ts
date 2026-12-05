@@ -19,6 +19,12 @@ export async function githubWebhook(request:Request){
  let data;try{data=JSON.parse(body.toString('utf8'));}catch{return Response.json({error:'Invalid payload.'},{status:400});}
  const event=request.headers.get('x-github-event');
  if(!data || !Number.isSafeInteger(data.installation?.id))return Response.json({accepted:true}, {status:202});
+ if (event === 'pull_request_review_thread' && ['resolved','unresolved'].includes(data.action)) {
+   if (Number.isSafeInteger(data.repository?.id) && Number.isSafeInteger(data.pull_request?.number))
+     await database().query('UPDATE api_pull_request_workflow SET thread_sync_due=clock_timestamp() WHERE installation_id=$1 AND repository_id=$2 AND number=$3',
+       [data.installation.id,String(data.repository.id),data.pull_request.number]);
+   return Response.json({accepted:true},{status:202});
+ }
  if (event === 'check_run' && data.action === 'rerequested') {
    await enqueueCheckRerequest(data, request.headers.get('x-github-delivery'));
    return Response.json({accepted:true},{status:202});

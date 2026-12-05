@@ -4,7 +4,7 @@ import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { fetchRepositoryRevision } from "../../src/metadata";
+import { fetchRepositoryRevision, revisionHasEmptyTree } from "../../src/metadata";
 import type { Worker } from "../../src/repository-store";
 
 test('fresh HEAD lookup verifies repository identity and safely handles branch names',async(t)=>{
@@ -44,4 +44,20 @@ test('fresh HEAD lookup verifies repository identity and safely handles branch n
   assert.equal(await fetchRepositoryRevision(worker,new AbortController().signal),sha,'first commit is discovered even while metadata size is still zero');
   repoId=17;sha='not-a-commit';await assert.rejects(fetchRepositoryRevision(worker,new AbortController().signal),/invalid_metadata/);
  }finally{await rm(directory,{recursive:true,force:true});}
+});
+
+test('an empty index sample is only called an empty tree for the matching pinned commit', async t => {
+ const worker = { full_name: 'team/repo' } as Worker;
+ const revision = 'a'.repeat(40), signal = new AbortController().signal;
+ let sha = revision, tree = 'b'.repeat(40);
+ t.mock.method(globalThis, 'fetch', async (input: string) => {
+  assert.equal(new URL(input).pathname, '/repos/team/repo/git/commits/' + revision);
+  return Response.json({ sha, tree: { sha: tree } });
+ });
+ const check = () => revisionHasEmptyTree(worker, revision, 'test', signal);
+ assert.equal(await check(), false);
+ tree = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
+ assert.equal(await check(), true);
+ sha = 'c'.repeat(40);
+ await assert.rejects(check(), /invalid_metadata/);
 });

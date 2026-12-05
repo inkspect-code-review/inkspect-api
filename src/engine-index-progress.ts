@@ -15,9 +15,16 @@ export function indexStage(previous: Progress, stage: string, message: string): 
   return mergeIndexProgress(previous, { stage, logs: [{ key: `progress:${stage}`, at: new Date().toISOString(), message }] });
 }
 
+export function emptyBranchProgress(progress: Progress) {
+  return indexStage({ ...progress, summary: undefined }, 'empty_branch', 'The indexed default branch contains no files.');
+}
+
 export function needsIndexStats(index: Pick<RepositoryIndex, 'status' | 'progress'>) {
-  return ['completed', 'failed'].includes(index.status) && index.progress.indexed && !index.progress.scan?.measured
-    && !(index.progress.scan?.total > 0);
+  const p = index.progress;
+  if (!p.indexed || p.scan?.total > 0) return false;
+  if (!p.scan?.measured) return ['completed', 'failed'].includes(index.status);
+  // Older indexes counted only regular blobs. Recheck zero counts against the full tree.
+  return index.status === 'completed' && p.chunks === 0 && p.stage === 'completed';
 }
 
 // The Rust writer renames a complete snapshot atomically. Serialize callbacks
