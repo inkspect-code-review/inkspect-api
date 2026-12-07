@@ -65,6 +65,8 @@
     "./metadata-worker": "./src/metadata-worker.ts",
     "./metadata-worker.ts": "./src/metadata-worker.ts",
     "./github-thread-states": "./src/github-thread-states.ts",
+    "./migrations/019_default_automatic_round_limit.sql": "./migrations/019_default_automatic_round_limit.sql",
+    "./migrations/018_automatic_round_limit.sql": "./migrations/018_automatic_round_limit.sql",
     "./migrations/017_github_finding_threads.sql": "./migrations/017_github_finding_threads.sql",
     "./metadata": "./src/metadata.ts",
     "./metadata.ts": "./src/metadata.ts",

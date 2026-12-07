@@ -6,6 +6,18 @@ as appropriate. The package's `0.1.0` version is not a claim of a tagged release
 
 ## Unreleased
 
+- 2026-12-07 — Keep a moved finding eligible for a new inline comment when the diff cannot confirm its original enclosing method.
+
+- 2026-12-06 — Raise the default automatic review limit from 5 to 20 rounds per pull request and resume eligible paused reviews.
+
+- 2026-12-06 — Update one PR summary across rounds, submit new inline findings together, and reuse open threads for matching findings in a moved code scope.
+
+- 2026-12-06 — Pause automatic reviews per pull request at a configurable workspace limit, with a default of five rounds and a manual review command.
+
+- 2026-12-05 — Identify published PR summaries by report and synchronize participant feedback in the PR conversation.
+
+- 2026-12-05 — Wake thread synchronization on inline replies and allow hosts to process finding feedback independently of review requests.
+
 - 2026-12-05 — Give each reviewed PR head a numbered GitHub comment from queueing through completion. Anchor single-line prose on an adjacent changed line when its reported coordinate is blank context and the edit is unambiguous.
 
 - 2026-12-05 — Allow worker hosts to pass optional error reporting settings to the Rust subprocess.

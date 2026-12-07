@@ -19,6 +19,13 @@ export async function githubWebhook(request:Request){
  let data;try{data=JSON.parse(body.toString('utf8'));}catch{return Response.json({error:'Invalid payload.'},{status:400});}
  const event=request.headers.get('x-github-event');
  if(!data || !Number.isSafeInteger(data.installation?.id))return Response.json({accepted:true}, {status:202});
+ const feedbackPull = event === 'pull_request_review_comment' && Number.isSafeInteger(data.comment?.in_reply_to_id)
+   ? data.pull_request?.number : event === 'issue_comment' && data.issue?.pull_request ? data.issue.number : undefined;
+ if (Number.isSafeInteger(feedbackPull) && ['created','edited','deleted'].includes(data.action) &&
+     data.comment?.user?.type === 'User' && Number.isSafeInteger(data.repository?.id)) {
+   await database().query('UPDATE api_pull_request_workflow SET thread_sync_due=clock_timestamp() WHERE installation_id=$1 AND repository_id=$2 AND number=$3',
+     [data.installation.id,String(data.repository.id),feedbackPull]);
+ }
  if (event === 'pull_request_review_thread' && ['resolved','unresolved'].includes(data.action)) {
    if (Number.isSafeInteger(data.repository?.id) && Number.isSafeInteger(data.pull_request?.number))
      await database().query('UPDATE api_pull_request_workflow SET thread_sync_due=clock_timestamp() WHERE installation_id=$1 AND repository_id=$2 AND number=$3',

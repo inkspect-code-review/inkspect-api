@@ -29,7 +29,7 @@ node --env-file=.env.local dist/engine-admin.mjs activate GENERATION http://127.
 
 ## Automatic reviews
 
-Each new PR head starts a numbered review round. Its GitHub comment shows the commit and is updated with progress and the final report. Earlier rounds remain in the conversation.
+Each reviewed head updates one pull request summary with the commit, scores and findings. The last completed report stays visible while the next review runs. Follow progress in GitHub Checks and past reviews in the dashboard. New inline findings arrive together in one GitHub review. Continuing findings link to their existing threads.
 
 Workspace owners and admins configure automatic reviews through `/api/review-settings`.
 

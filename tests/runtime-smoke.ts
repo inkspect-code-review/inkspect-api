@@ -79,6 +79,9 @@ try{
  assert.deepEqual((await (await request(reviewSettingsPath)).json()).ignored_authors,[]);
  assert.equal((await (await request(reviewSettingsPath)).json()).check_threshold,'P0');
  assert.equal((await (await request(reviewSettingsPath)).json()).review_language,'english');
+ assert.equal((await (await request(reviewSettingsPath)).json()).automatic_round_limit,20);
+ const limitResponse=await request(reviewSettingsPath,{automatic_round_limit:3});
+ assert.equal(limitResponse.status,200);assert.equal((await limitResponse.json()).automatic_round_limit,3);
  const languageResponse=await request(reviewSettingsPath,{review_language:'pull_request'});
  assert.equal(languageResponse.status,200);
  assert.equal((await (await request(reviewSettingsPath)).json()).review_language,'pull_request');

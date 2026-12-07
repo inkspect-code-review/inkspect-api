@@ -30,10 +30,16 @@ export function sameIssue(before: string, now: string) {
   return title.shared >= 1 && reason.shared >= 4 && reason.fraction >= 0.4 && fix.shared >= 3 && fix.fraction >= 0.4;
 }
 
-export function originalThread(threads: FindingThread[], job: string, finding: { id: string; location: { path: string; start_line: number } }, body: string) {
-  // GitHub maps surviving lines to their current position after a push/rebase.
-  return threads.find(thread => !thread.outdated && thread.job !== job && thread.path === finding.location.path &&
-    thread.line === finding.location.start_line && (thread.finding === finding.id || sameIssue(thread.body, body)));
+export function originalThread(threads: FindingThread[], job: string, finding: { id: string; location: { path: string; start_line: number } }, body: string, scope?: string) {
+  const candidates = threads.filter(thread => thread.job !== job && thread.path === finding.location.path);
+  const exact = candidates.find(thread => !thread.outdated && thread.line === finding.location.start_line &&
+    (thread.finding === finding.id || sameIssue(thread.body, body)));
+  if (exact) return exact;
+  // A moved or outdated anchor needs both a matching code scope and a matching diagnosis.
+  // Never pick arbitrarily between two threads about similar code.
+  if (!scope) return;
+  const moved = candidates.filter(thread => thread.scope === scope && sameIssue(thread.body, body));
+  return moved.length === 1 ? moved[0] : undefined;
 }
 
 type SummaryFinding = { id: string; title: string };
