@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readResolvedThreads } from "./github-thread-states";
 import { repositoryAccess } from "./metadata";
 import type { Worker } from "./repository-store";
@@ -358,7 +359,8 @@ class PatchLines extends Set<number> {
 export function patchRightLines(patch: string) {
   const lines = new PatchLines();
   let right = 0;
-  let scope: string | undefined;
+  let prefix: ReturnType<typeof createHash> | undefined;
+  let scope: { key: string; indent: string } | undefined;
   const additions = new Set<number>();
   const blanks: number[] = [];
   function finishHunk() {
@@ -371,16 +373,32 @@ export function patchRightLines(patch: string) {
   }
   for (const line of patch.split('\n')) {
     const hunk = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
-    if (hunk) { finishHunk(); right = Number(hunk[1]); scope = functionScope(line.slice(hunk[0].length)); continue; }
+    if (hunk) {
+      finishHunk();
+      right = Number(hunk[1]);
+      // A hunk heading can name a method while omitting its enclosing types.
+      // Only a contiguous target prefix from line one establishes that context.
+      prefix = right === 1 ? createHash('sha256') : undefined;
+      scope = undefined;
+      continue;
+    }
     if (right < 1 || !(line.startsWith('+') || line.startsWith(' '))) continue;
     if (line.startsWith('+') && line.slice(1).trim()) additions.add(right);
     if (line.startsWith(' ') && !line.trim()) blanks.push(right);
     const code = line.slice(1);
-    const declaration = functionScope(code);
-    if (declaration) scope = declaration;
-    else if (/^\s*(?:(?:public|private|export|final)\s+)*(?:class|struct|interface|enum|impl|extension)\s+/.test(code)) scope = undefined;
-    else if (/^\s*}\s*;?\s*$/.test(code) && code.trimStart() === code) scope = undefined;
-    if (scope) lines.scopes.set(right, scope);
+    if (prefix) {
+      prefix.update(code).update('\n');
+      const indent = /^\s*/.exec(code)![0];
+      if (functionScope(code) && /[{:]\s*$/.test(code)) {
+        // Both revisions must agree through the declaration, including its owners.
+        scope = { key: prefix.copy().digest('hex'), indent };
+      } else if (scope && code.trim() && (code.includes('}') ||
+          indent === scope.indent || !indent.startsWith(scope.indent) ||
+          /^\s*(?:(?:public|private|export|final)\s+)*(?:class|struct|interface|enum|impl|extension|namespace|module)\s+/.test(code))) {
+        scope = undefined;
+      }
+      if (scope) lines.scopes.set(right, scope.key);
+    }
     lines.add(right++);
   }
   finishHunk();

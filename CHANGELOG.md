@@ -6,6 +6,8 @@ as appropriate. The package's `0.1.0` version is not a claim of a tagged release
 
 ## Unreleased
 
+- 2026-12-07 — Keep a moved finding eligible for a new inline comment when the diff cannot confirm its original enclosing method.
+
 - 2026-12-06 — Raise the default automatic review limit from 5 to 20 rounds per pull request and resume eligible paused reviews.
 
 - 2026-12-06 — Update one PR summary across rounds, submit new inline findings together, and reuse open threads for matching findings in a moved code scope.

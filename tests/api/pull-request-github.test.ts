@@ -127,14 +127,25 @@ test('a rejected grouped review retries once and links each submitted comment by
 });
 
 test('moved findings require an unambiguous diagnosis in the same file and named code scope', () => {
-  const lines=patchRightLines('@@ -2 +8 @@ func refreshCache() {\n-old\n+new');
-  const scope=lineScope(lines,8);
-  assert.equal(scope,'func refreshCache() {');
-  const old={id:1,job:'previous',finding:'f1',path:'a.swift',line:2,outdated:true,scope,body:'The cache refresh overwrites the last valid result'};
-  const finding={id:'f2',location:{path:old.path,start_line:8}};
+  const patch = (owner: string, extra: string[]) => patchRightLines([
+    '@@ -1,4 +1,' + (5 + extra.length) + ' @@', ' class ' + owner + ' {',
+    '   func refreshCache() {', ...extra, '+    cache.clear()', '   }', ' }',
+  ].join('\n'));
+  const scope = lineScope(patch('First', ['+    prepare()']), 4);
+  const oldScope = lineScope(patch('First', []), 3);
+  assert.ok(oldScope);
+  const old={id:1,job:'previous',finding:'f1',path:'a.swift',line:3,outdated:true,scope:oldScope,body:'The cache refresh overwrites the last valid result'};
+  const finding={id:'f2',location:{path:old.path,start_line:4}};
   const match=(threads:typeof old[],body=old.body)=>originalThread(threads,'current',finding,body,scope);
   assert.equal(match([old])?.id,1);
-  assert.equal(match([{...old,scope:'func invalidateCache() {'}]),undefined);
+  const otherClass = lineScope(patch('Second', ['+    prepare()']), 4);
+  assert.equal(originalThread([old],'current',finding,old.body,otherClass),undefined);
+  const partial = patchRightLines('@@ -2 +8 @@ func refreshCache() {\n-old\n+new');
+  assert.equal(lineScope(partial,8),undefined);
+  assert.equal(lineScope(patchRightLines('@@ -7,2 +7,2 @@\n   func refreshCache() {\n+    cache.clear()'),8),undefined);
+  const twoHunks = '@@ -1,2 +1,2 @@\n class First {\n   func refreshCache() {\n@@ -20 +20 @@ func refreshCache() {\n-old\n+    cache.clear()';
+  assert.equal(lineScope(patchRightLines(twoHunks),20),undefined);
+  assert.equal(lineScope(patch('First', []),4),undefined);
   assert.equal(match([{...old,path:'b.swift'}]),undefined);
   assert.equal(match([old],'A different defect'),undefined);
   assert.equal(match([old,{...old,id:2}]),undefined);
