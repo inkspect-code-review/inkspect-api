@@ -199,13 +199,22 @@ export async function advancePull(row: Workflow, worker: Binding, github: PullGi
     }
     return null;
   }
-  if (!worker.automatic && !s.job) {
-    if (s.summary?.id) await publish('## Inkspect · Automatic reviews disabled\n\nEnable automatic reviews in workspace settings to continue.');
+  const targetChanged = s.head !== current.head || s.base !== current.base;
+  for (const message of messages) {
+    if (message.state.done || message.state.ignored) continue;
+    if ((!worker.automatic && (message.intent !== 'review' || (targetChanged && message.state.requested))) ||
+        !await github.canReview(message.sender)) {
+      message.state.ignored = true; await saveMessage(message);
+    }
+  }
+  const manualRequest = messages.some(m => m.intent === 'review' && !m.state.done && !m.state.ignored);
+  const canAdmit = () => worker.automatic || s.manualAdmission === true;
+  if (!canAdmit() && !manualRequest && !s.job) {
+    if (s.summary?.id) await publish(`## Inkspect · Automatic reviews disabled\n\nComment \`@${appLogin()} review\` to review the current commit.`);
     return null;
   }
-  if (s.head !== current.head || s.base !== current.base) {
+  if (targetChanged) {
     await stopCheck();
-    if (!worker.automatic) return null;
     if (s.job) {
       const old = await send(`/jobs/${s.job}`) as ReviewJob;
       if (!terminal(old.job.status)) await send(`/jobs/${s.job}/cancel`, 'POST', {});
@@ -214,7 +223,9 @@ export async function advancePull(row: Workflow, worker: Binding, github: PullGi
     if (s.head !== current.head) {
       s.round = s.head && (s.reviewedHead === s.head || s.job) ? (s.round ?? 1) + 1 : s.round ?? 1;
     }
-    // Notes that have not reached a review yet apply to the new commit's review.
+    // Pending automatic notes follow the next commit. In manual mode a fresh
+    // request for this revision supplies its own notes.
+    if (!worker.automatic) delete s.notes;
     s.head = current.head; s.base = current.base; delete s.job; delete s.rerun; delete s.index; s.findings = {}; delete s.error;
     delete s.manualAdmission; delete s.admitting; delete s.published; delete s.reuseCheck;
     await save();
@@ -224,12 +235,12 @@ export async function advancePull(row: Workflow, worker: Binding, github: PullGi
     if (!s.eyes) { await guard(); await github.eyes(); s.eyes = true; await save(); }
     if (!s.summary?.id) await publish(`## Inkspect · Review queued\n\n👀 Preparing repository context for commit \`${s.head}\`.`);
   };
-  if (s.job || s.manualAdmission || s.admitting || !limitReached()) await ensureQueuedComment();
+  if (s.job || s.manualAdmission || (worker.automatic && (s.admitting || !limitReached()))) await ensureQueuedComment();
   let job: ReviewJob | undefined = s.job ? await send(`/jobs/${s.job}`) : undefined;
   const requested = row.github_rerequest;
   const rerequest = !!(requested && requested.delivery !== s.lastCheckDelivery && requested.head === current.head && requested.base === current.base &&
     requested.check === s.check?.id && worker.automatic && await github.canReview(requested.sender));
-  if (s.check?.head === current.head && (s.job || rerequest || (!s.rerun && !s.notes?.length)) && !s.admitting) {
+  if (s.check?.head === current.head && (s.job || rerequest || (worker.automatic && !s.rerun && !s.notes?.length)) && !s.admitting) {
     const matching = await services.matchingReview?.(row, current.head, current.base, current.baseRef, rerequest);
     if (matching && matching !== s.job) {
       const replacement: ReviewJob = await send(`/jobs/${matching}`);
@@ -263,8 +274,6 @@ export async function advancePull(row: Workflow, worker: Binding, github: PullGi
   let deferred = false;
   for (const message of messages) {
     if (message.state.done || message.state.ignored) continue;
-    if (!worker.automatic) continue;
-    if (!await github.canReview(message.sender)) { message.state.ignored = true; await saveMessage(message); continue; }
     // Inline conversations attach to this app's own finding threads, or to the
     // thread where a participant addressed the App with a review note.
     const parent = message.kind === 'inline' && message.reply_to ? await github.inlineParent(Number(message.reply_to)) : undefined;
@@ -305,7 +314,7 @@ export async function advancePull(row: Workflow, worker: Binding, github: PullGi
         await stopCheck();
         s.rerun = job.job.id; delete s.job; s.findings = {}; delete s.notes; job = undefined;
       }
-      if (!job && !s.admitting) s.manualAdmission = true;
+      if (!job && (!s.admitting || !worker.automatic)) s.manualAdmission = true;
       if (note) s.notes = [...(s.notes ?? []), note];
       await save();
       // Persist intent before starting; a crash cannot turn a duplicate delivery
@@ -328,7 +337,7 @@ export async function advancePull(row: Workflow, worker: Binding, github: PullGi
   if (!s.job) {
     // Read the setting again at the point of paid admission, not only receipt.
     await guardBinding();
-    if (!worker.automatic) return null;
+    if (!canAdmit()) return null;
     if (isIgnoredAuthor(current.author, worker.ignored_authors)) return 1000;
     const shouldPause = () => !s.manualAdmission && !s.admitting && limitReached();
     if (shouldPause()) { await publishLimitNotice(); return null; }
@@ -350,7 +359,7 @@ export async function advancePull(row: Workflow, worker: Binding, github: PullGi
         if (!s.index || (index && index.id !== s.index)) s.index = randomUUID();
         await save();
         await guard();
-        if (!worker.automatic) return null;
+        if (!canAdmit()) return null;
         if (shouldPause()) { await publishLimitNotice(); return null; }
         await services.admitIndex(row.organization_id, worker.subject, row.repository_id, s.index);
         index = await services.enqueueIndex(worker, s.index, worker.subject, false);
@@ -363,7 +372,7 @@ export async function advancePull(row: Workflow, worker: Binding, github: PullGi
     const admissionCheck = `admission/${row.id}/${current.head}/${current.base}/${s.rerun ?? 'first'}`;
     if (s.check?.job !== admissionCheck) await publish(`## Inkspect · Review queued\n\n${indexNote} Reviewing commit \`${s.head}\`.`);
     await guard();
-    if (!worker.automatic) return null;
+    if (!canAdmit()) return null;
     if (shouldPause()) { await publishLimitNotice(); return null; }
     // Freeze the notes before the first attempt: an uncertain admission retries
     // with the identical request, so the engine and billing deduplicate it.

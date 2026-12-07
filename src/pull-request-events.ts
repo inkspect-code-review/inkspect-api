@@ -131,7 +131,7 @@ export async function enqueuePullEvent(event: PullEvent, pool = database()) {
         WHERE excluded.merged_at > api_merge_index_refresh.merged_at`,
         [binding.organizationId,String(event.repository),binding.id,event.installation,event.mergedAt,randomUUID()]);
     }
-    if (binding.automatic === false) { await tx.query('COMMIT'); return; }
+    if (binding.automatic === false && event.message?.intent !== 'review') { await tx.query('COMMIT'); return; }
     const row = (await tx.query(`INSERT INTO api_pull_request_workflow(id,organization_id,repository_id,connection_id,installation_id,number)
       VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(organization_id,repository_id,connection_id,installation_id,number)
       DO UPDATE SET wake_at=clock_timestamp(),next_run_at=clock_timestamp() RETURNING id`,
