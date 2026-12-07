@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { Pool } from 'pg';
-import { enqueuePullEvent } from '../../src/pull-request-events';
+import { enqueuePullEvent, parsePullEvent } from '../../src/pull-request-events';
 import { processMergeRefresh, type WorkflowServices } from '../../src/pull-request-workflow-core';
 
 test('concurrent merges, redelivery and a manual refresh share one repository deadline', {
@@ -61,8 +61,39 @@ test('concurrent merges, redelivery and a manual refresh share one repository de
   }
 });
 
+test('disabled automation queues only the addressed review and deduplicates redelivery', {
+  skip: !process.env.INKSPECT_DEPLOY_TEST_DATABASE_URL,
+}, async () => {
+  const schema = 'manual_review_' + randomUUID().replaceAll('-', '');
+  const pool = new Pool({ connectionString: process.env.INKSPECT_DEPLOY_TEST_DATABASE_URL, options: '-c search_path=' + schema });
+  try {
+    await pool.query('CREATE SCHEMA ' + schema);
+    for (const migration of ['002_pull_request_workflows', '003_pull_request_message_notes']) {
+      await pool.query(await readFile(new URL('../../migrations/' + migration + '.sql', import.meta.url), 'utf8'));
+    }
+    await pool.query(`CREATE TABLE "githubConnection"(id text,"organizationId" text,"installationId" text,repositories jsonb);
+      CREATE TABLE "githubRepositoryClaim"("organizationId" text,"repositoryId" text);
+      INSERT INTO "githubConnection" VALUES('c','org','7','[{"id":17,"fullName":"org/repo"}]');
+      INSERT INTO "githubRepositoryClaim" VALUES('org','17');
+      INSERT INTO api_review_settings(organization_id,automatic,updated_by) VALUES ('org',false,'owner')`);
+    const scope = { installation: 7, repository: 17, fullName: 'org/repo', number: 9 };
+    await enqueuePullEvent(scope, pool);
+    assert.equal((await pool.query('SELECT id FROM api_pull_request_workflow')).rowCount, 0);
+    const sender = { login: 'owner', type: 'User' };
+    const request = parsePullEvent('issue_comment', { installation: { id: 7 }, repository: { id: 17, full_name: 'org/repo' },
+      action: 'created', issue: { number: 9, pull_request: {} }, sender, comment: { id: 123, user: sender, body: '@inkspectsi review' } });
+    assert.ok(request);
+    await Promise.all([enqueuePullEvent(request, pool), enqueuePullEvent(request, pool)]);
+    assert.deepEqual((await pool.query('SELECT number FROM api_pull_request_workflow')).rows, [{ number: 9 }]);
+    assert.deepEqual((await pool.query('SELECT comment_id,sender,intent FROM api_pull_request_message')).rows,
+      [{ comment_id: '123', sender: 'owner', intent: 'review' }]);
+  } finally {
+    await pool.query('DROP SCHEMA IF EXISTS ' + schema + ' CASCADE');
+    await pool.end();
+  }
+});
+
 test("merged PRs stay merged across delayed webhook deliveries and all recorded revisions", { skip: !process.env.INKSPECT_DEPLOY_TEST_DATABASE_URL }, async () => {
-  const { parsePullEvent } = await import("../../src/pull-request-events");
   const { withPullStates } = await import("../../src/review-pull-state");
   const { pools } = await import("../../src/database");
   const schema = "pr_history_" + randomUUID().replaceAll("-","");

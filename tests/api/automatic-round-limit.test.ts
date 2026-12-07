@@ -57,6 +57,24 @@ test('twenty automatic admissions per PR, one pause notice and one manual admiss
   assert.equal(other.starts, 1);
 });
 
+test('with automation disabled only a fresh authorized comment starts a review', async () => {
+  const f = workflow();
+  f.worker.automatic = false;
+  await f.push(1);
+  f.request('visitor'); await f.step();
+  assert.equal(f.indexReads, 0);
+  assert.equal(f.row.state.eyes, undefined);
+  f.request('owner'); await f.step(); await f.step();
+  assert.equal(f.starts, 1);
+  assert.equal(f.row.state.automaticRounds, 0);
+  await f.push(2);
+  assert.equal(f.indexReads, 1);
+  assert.equal(f.starts, 1);
+  f.request('owner'); await f.step(); await f.step();
+  assert.equal(f.starts, 2);
+  assert.equal(f.row.state.automaticRounds, 0);
+});
+
 test('raising or disabling the limit resumes the current head; manual reviews do not use a round', async () => {
   const f = workflow(1);
   f.request('owner'); await f.push(1);
