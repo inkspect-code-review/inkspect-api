@@ -12,7 +12,7 @@ for (const signal of ['SIGTERM','SIGINT','SIGUSR2'] as const) process.once(signa
 const threadSync = (async () => {
   while (!draining) {
     let worked = false;
-    try { worked = await refreshFindingThreads(AbortSignal.timeout(90_000)); }
+    try { worked = await refreshFindingThreads(AbortSignal.timeout(90_000), undefined, services.syncThreadReplies); }
     catch (error) { captureError("github.finding_threads_unavailable", error); }
     if (!draining) await setTimeout(worked ? 1000 : 5000);
   }

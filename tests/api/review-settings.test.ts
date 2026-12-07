@@ -9,7 +9,11 @@ test('automatic review settings require workspace membership, owner/admin, same 
   let threshold: CheckThreshold = 'P0';
   let direction: 'TD' | 'LR' = 'TD';
   let language: ReviewLanguage = 'english';
-  const services = { reviewPresentationSettings: async () => ({ diagram_direction: direction, review_language: language }),
+  let limit = 20;
+  const services = { automaticRoundLimit: async () => limit,
+    saveAutomaticRoundLimit: async (org: string, user: string, next: number) => {
+      assert.equal(org, 'org'); assert.equal(user, 'user'); limit = next;
+    }, reviewPresentationSettings: async () => ({ diagram_direction: direction, review_language: language }),
     saveReviewLanguage: async (org: string, user: string, value: ReviewLanguage) => {
       assert.equal(org, 'org'); assert.equal(user, 'user'); language = value;
     }, saveDiagramDirection: async (org: string, user: string, value: 'TD' | 'LR') => {
@@ -80,6 +84,17 @@ test('automatic review settings require workspace membership, owner/admin, same 
     const res = await reviewSettings(listRequest({ review_language: value }), auth, services);
     assert.equal(res.status, 200);
     assert.equal((await res.json()).review_language, value);
+  }
+  assert.equal((await (await reviewSettings(request(), auth, services)).json()).automatic_round_limit, 20);
+  for (const invalid of [-1, 0.5, '5', null, false, 2147483648]) {
+    assert.equal((await reviewSettings(listRequest({ automatic_round_limit: invalid }), auth, services)).status, 400);
+  }
+  role = 'member';
+  assert.equal((await reviewSettings(listRequest({ automatic_round_limit: 0 }), auth, services)).status, 403);
+  role = 'admin';
+  for (const next of [1, 8, 0]) {
+    const res = await reviewSettings(listRequest({ automatic_round_limit: next }), auth, services);
+    assert.equal(res.status, 200); assert.equal((await res.json()).automatic_round_limit, next);
   }
   signedIn = false; assert.equal((await reviewSettings(request(), auth, services)).status, 401);
 });

@@ -13,7 +13,7 @@ test('concurrent merges, redelivery and a manual refresh share one repository de
   const pool = new Pool({connectionString:process.env.INKSPECT_DEPLOY_TEST_DATABASE_URL,options:'-c search_path='+schema});
   try {
     await pool.query('CREATE SCHEMA '+schema);
-    for (const file of ['001_repository_api','002_pull_request_workflows','008_ignored_pr_authors','009_check_threshold','012_merge_index_refresh']) {
+    for (const file of ['001_repository_api','002_pull_request_workflows','008_ignored_pr_authors','009_check_threshold','012_merge_index_refresh', '018_automatic_round_limit']) {
       await pool.query(await readFile(new URL('../../migrations/'+file+'.sql',import.meta.url),'utf8'));
     }
     await pool.query(`CREATE TABLE "githubConnection"(id text,"organizationId" text,"installationId" text,repositories jsonb);

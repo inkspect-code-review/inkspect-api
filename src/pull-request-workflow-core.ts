@@ -13,26 +13,26 @@ import { ReviewError } from "@inkspect/core/lib/review-access";
 import type { ReportResponse, ReviewJob } from "@inkspect/core/lib/review-types";
 import { database } from "./database";
 import { eligibility, enqueueIndex, lastIndexed, latestIndex, type Worker } from "./repository-store";
-import { CheckUnavailable, findingAnchor, PullGitHub, type CheckNotice, type Delivery, type ReviewCheck, type CheckPhase } from "./pull-request-github";
+import { CheckUnavailable, findingAnchor, lineScope, type PublishedComment, PullGitHub, type CheckNotice, type Delivery, type ReviewCheck, type CheckPhase } from "./pull-request-github";
 import { overviewSeverity, overviewSeverities } from "@inkspect/core/lib/review-overview";
 import { originalThread, linkedFindingSummary } from "./continuing-findings";
-import { findingBody, reportBody, safeText, publicationLabels } from "./pull-request-report";
+import { findingBody, reportBody, safeText, englishPublicationLabels, publicationLabels } from "./pull-request-report";
 import { INVALID_IGNORE, REVIEW_BUDGET_LIMIT, reviewBudgetNotice } from "./engine-contract";
 import { appLogin } from "./pull-request-events";
-import { isIgnoredAuthor, checkThresholds, type CheckThreshold } from "./review-settings";
+import { isIgnoredAuthor, defaultAutomaticRoundLimit, checkThresholds, type CheckThreshold } from "./review-settings";
 
 const ignoreDocs = '[how `.inkspectignore` works](https://inkspect.si/inkspectignore)';
 
 export type ReviewNote = { author: string; body: string };
 // notes: participant requests for the next admission, frozen while admitting.
 // published: the completed job whose report is already on the pull request.
-export type WorkflowState = { round?: number; head?: string; base?: string; index?: string; indexHead?: string; job?: string; rerun?: string; stopped?: boolean;
-  check?: ReviewCheck; eyes?: boolean; summary?: Delivery; progress?: Delivery; findings?: Record<string, Delivery & { continued?: number }>; error?: string;
+export type WorkflowState = { automaticRounds?: number; manualAdmission?: boolean; limitNotice?: Delivery; round?: number; head?: string; base?: string; index?: string; indexHead?: string; job?: string; rerun?: string; stopped?: boolean;
+  stickySummary?: boolean; reviewedHead?: string; check?: ReviewCheck; eyes?: boolean; summary?: Delivery; progress?: Delivery; findings?: Record<string, Delivery & { continued?: number }>; error?: string;
   resolutions?: Record<string, ResolutionDelivery>; resolutionJob?: string; reportJob?: string;
   lastCheckDelivery?: string; reuseCheck?: boolean; notes?: ReviewNote[]; admitting?: boolean; published?: string };
 export type Workflow = { id: string; organization_id: string; repository_id: string; connection_id: string;
   installation_id: string; number: number; github_rerequest?: { delivery: string; check: number; head: string; base: string; sender: string }; state: WorkflowState };
-type Binding = Worker & { subject: string; automatic: boolean; check_threshold?: CheckThreshold; ignored_authors?: string[] };
+type Binding = Worker & { subject: string; automatic: boolean; automatic_round_limit?: number; check_threshold?: CheckThreshold; ignored_authors?: string[] };
 type Message = { comment_id: string; kind: 'issue' | 'inline'; sender: string; intent: 'review' | 'explain'; reply_to: string | null;
   note?: string | null; state: { ignored?: boolean; eyes?: boolean; requested?: boolean; job?: string; done?: boolean; delivery?: Delivery } };
 const terminal = (status: string) => ['completed', 'failed', 'cancelled'].includes(status);
@@ -42,6 +42,10 @@ const fitsNotes = (notes: ReviewNote[], note: ReviewNote) =>
 
 const commonServices = { engineRequest, admitIndex, eligibility, enqueueIndex, lastIndexed, latestIndex };
 export type WorkflowServices = typeof commonServices & { reviewLifecycle: ReviewLifecycle; pausedLabel: string; admissionHelp: string;
+  beforeSummaryEdit?: (row: Workflow, comment: PublishedComment) => Promise<void>;
+  dismissedThreads?: (row: Workflow, github: PullGitHub) => Promise<Set<number>>;
+  syncThreadReplies?: (row: Workflow, github: PullGitHub) => Promise<void>;
+  isFindingFeedback?: (row: Workflow, github: PullGitHub, commentId: string, kind: 'inline'|'issue') => Promise<boolean>;
   handlesAutomaticReview?: (repositoryId: string) => Promise<boolean>;
   prepareReviewIndex?: (row: Workflow, worker: Binding, save: () => Promise<void>) => Promise<string>;
   matchingReview?: (row: Workflow, head: string, base: string, baseRef: string, rerequest: boolean) => Promise<string | undefined>;
@@ -55,6 +59,12 @@ export async function advancePull(row: Workflow, worker: Binding, github: PullGi
   const s = row.state;
   // Older workflows only recorded the report after all follow-up writes finished.
   s.reportJob ??= s.published;
+  // Older workflow receipts tracked one round per head, including a pending head.
+  s.automaticRounds ??= s.head ? Math.max(0, (s.round ?? 1) - (s.job ? 0 : 1)) : 0;
+  const limitReached = () => {
+    const limit = worker.automatic_round_limit ?? defaultAutomaticRoundLimit;
+    return limit > 0 && s.automaticRounds! >= limit;
+  };
   const reviewCommand = `@${appLogin()} review again`;
   const claims = { tenant: row.organization_id, subject: worker.subject, connection: row.connection_id,
     installation: Number(row.installation_id), repository: Number(row.repository_id) };
@@ -115,12 +125,23 @@ export async function advancePull(row: Workflow, worker: Binding, github: PullGi
   }
   const roundTitle = () => s.round ? `Review round ${s.round} · \`${s.head!.slice(0, 7)}\`` : '';
   const roundBody = (body: string) => s.round ? `**${roundTitle()}**\n\n${body}` : body;
-  const roundMarker = (kind: 'pr' | 'progress') => {
-    const marker = `<!-- inkspect:${kind}:${row.id} -->`;
-    // Keep the first marker for report-history readers. The complete marker
-    // distinguishes retries of this round from comments on earlier revisions.
-    return s.round ? `${marker}\n<!-- inkspect:round:${s.round}:${s.head} -->` : marker;
-  };
+  const summaryMarker = `<!-- inkspect:pr:${row.id} -->`;
+  if (!s.stickySummary) {
+    // Older workers kept the latest round's receipt. Adopt the oldest surviving
+    // app-owned summary and leave conversations on subsequent rounds intact.
+    if (s.head && (s.round ?? 1) > 1) {
+      const comments = await github.list(`${github.root}/issues/${row.number}/comments`);
+      const first = comments.find(c => github.owns(c) && c.body?.startsWith(summaryMarker + '\n'));
+      if (first) {
+        s.summary = { id: first.id, body: first.body };
+        s.reportJob ??= /^<!-- inkspect:report:(J-[a-f0-9]{32}) -->$/m.exec(first.body)?.[1]
+          ?? /[?&]jobId=(J-[a-f0-9]{32})\)/.exec(first.body)?.[1];
+      }
+    }
+    if (s.head && (s.summary || s.job)) s.reviewedHead = s.head;
+    s.stickySummary = true;
+    await save();
+  }
   const guard = async () => {
     await guardBinding();
     const live = await github.snapshot();
@@ -128,21 +149,26 @@ export async function advancePull(row: Workflow, worker: Binding, github: PullGi
     if (live.head !== current.head || live.base !== current.base || live.baseRef !== current.baseRef || live.open !== current.open || live.draft !== current.draft) throw new Error('Pull request changed');
   };
   const publishSummary = async (body: string, reportJob?: string) => {
-    const marker = roundMarker('pr');
-    body = roundBody(body);
+    const marker = summaryMarker;
+    body = roundBody(reportJob ? `<!-- inkspect:report:${reportJob} -->\n${body}` : body);
     s.summary ??= {};
     const receipt = s.summary;
     const saveSummary = async () => {
       if (reportJob && receipt.body === `${marker}\n${body}`) s.reportJob = reportJob;
       await save();
     };
-    await github.deliver(receipt, marker, body, 'issue', saveSummary, guard);
+    await github.deliver(receipt, marker, body, 'issue', saveSummary, guard, {}, 'update', async old => {
+      if (services.beforeSummaryEdit) { await services.beforeSummaryEdit(row, old); await save(); }
+    });
     if (reportJob && s.reportJob !== reportJob) { s.reportJob = reportJob; await save(); }
   };
   const publish = async (body: string) => {
-    if (!s.reportJob) return publishSummary(body);
-    s.progress ??= {};
-    await github.deliver(s.progress, roundMarker('progress'), roundBody(body), 'issue', save, guard);
+    if (!s.reportJob) await publishSummary(body);
+  };
+  const publishLimitNotice = async () => {
+    const limit = worker.automatic_round_limit ?? defaultAutomaticRoundLimit;
+    const body = `This pull request has reached its limit of ${limit} automatic review ${limit === 1 ? 'round' : 'rounds'}. Automatic reviews are paused while work continues. When you’re ready for another review, comment \`@${appLogin()} review\`.`;
+    await github.deliver(s.limitNotice ??= {}, `<!-- inkspect:round-limit:${row.id} -->`, body, 'issue', save, guard);
   };
   const completedNotice = () => `Review complete. [View the updated report](https://github.com/${worker.full_name}/pull/${row.number}#issuecomment-${s.summary!.id}).`;
   if (!current.open || current.draft) {
@@ -186,21 +212,19 @@ export async function advancePull(row: Workflow, worker: Binding, github: PullGi
       await services.reviewLifecycle.settle(row.organization_id, old);
     }
     if (s.head !== current.head) {
-      if (s.head && !s.published && (s.reportJob ? s.progress?.id : s.summary?.id)) {
-        await publish(`Review superseded by commit \`${current.head}\`.`);
-      }
-      s.round = s.head ? (s.round ?? 1) + 1 : 1;
-      delete s.summary;
-      delete s.progress;
-      delete s.reportJob;
+      s.round = s.head && (s.reviewedHead === s.head || s.job) ? (s.round ?? 1) + 1 : s.round ?? 1;
     }
     // Notes that have not reached a review yet apply to the new commit's review.
     s.head = current.head; s.base = current.base; delete s.job; delete s.rerun; delete s.index; s.findings = {}; delete s.error;
-    delete s.admitting; delete s.published; delete s.reuseCheck;
+    delete s.manualAdmission; delete s.admitting; delete s.published; delete s.reuseCheck;
     await save();
   }
-  if (!s.eyes) { await guard(); await github.eyes(); s.eyes = true; await save(); }
-  if (!s.summary?.id) await publish(`## Inkspect · Review queued\n\n👀 Preparing repository context for commit \`${s.head}\`.`);
+  const ensureQueuedComment = async () => {
+    s.reviewedHead = s.head;
+    if (!s.eyes) { await guard(); await github.eyes(); s.eyes = true; await save(); }
+    if (!s.summary?.id) await publish(`## Inkspect · Review queued\n\n👀 Preparing repository context for commit \`${s.head}\`.`);
+  };
+  if (s.job || s.manualAdmission || s.admitting || !limitReached()) await ensureQueuedComment();
   let job: ReviewJob | undefined = s.job ? await send(`/jobs/${s.job}`) : undefined;
   const requested = row.github_rerequest;
   const rerequest = !!(requested && requested.delivery !== s.lastCheckDelivery && requested.head === current.head && requested.base === current.base &&
@@ -223,6 +247,7 @@ export async function advancePull(row: Workflow, worker: Binding, github: PullGi
       if (job && ['failed', 'cancelled'].includes(job.job.status)) {
         s.rerun = job.job.id; delete s.job; job = undefined; s.findings = {};
       }
+      if (!job) s.manualAdmission = true;
       s.reuseCheck = true;
     }
     if (rerequest || matching && s.reuseCheck) await save();
@@ -245,6 +270,10 @@ export async function advancePull(row: Workflow, worker: Binding, github: PullGi
     const parent = message.kind === 'inline' && message.reply_to ? await github.inlineParent(Number(message.reply_to)) : undefined;
     const thread = parent?.id ?? (message.kind === 'inline' && message.intent === 'review' && message.note ? Number(message.reply_to ?? message.comment_id) : undefined);
     if (message.kind === 'inline' && !thread) { message.state.ignored = true; await saveMessage(message); continue; }
+    if (message.note && (message.kind === 'issue' || parent?.body.startsWith(`<!-- inkspect:finding:${row.id}:`)) &&
+        await services.isFindingFeedback?.(row, github, message.comment_id, message.kind)) {
+      message.state.done = true; await saveMessage(message); continue;
+    }
     const reply = async (body: string) => {
       message.state.delivery ??= {};
       await github.deliver(message.state.delivery, `<!-- inkspect:reply:${row.id}:${message.kind}:${message.comment_id} -->`, body,
@@ -252,7 +281,7 @@ export async function advancePull(row: Workflow, worker: Binding, github: PullGi
     };
     if (message.intent === 'explain') {
       const explanation = parent?.body?.replace(/^<!--[^\n]*-->\n/, '');
-      await reply(explanation || `I post a review round for each new PR head. Comment \`${reviewCommand}\` to request another review. Include @${appLogin()} when addressing me in a finding thread.`);
+      await reply(explanation || `I review new commits while automatic reviews are active. Comment \`${reviewCommand}\` to request another review. Include @${appLogin()} when addressing me in a finding thread.`);
       message.state.done = true; await saveMessage(message); continue;
     }
     if (!message.state.eyes) {
@@ -276,6 +305,7 @@ export async function advancePull(row: Workflow, worker: Binding, github: PullGi
         await stopCheck();
         s.rerun = job.job.id; delete s.job; s.findings = {}; delete s.notes; job = undefined;
       }
+      if (!job && !s.admitting) s.manualAdmission = true;
       if (note) s.notes = [...(s.notes ?? []), note];
       await save();
       // Persist intent before starting; a crash cannot turn a duplicate delivery
@@ -285,13 +315,13 @@ export async function advancePull(row: Workflow, worker: Binding, github: PullGi
     if (job && terminal(job.job.status) && message.state.job === job.job.id) {
       const labels = job.job.status === 'completed' ? publicationLabels((await completedReport(job.job.id)).report) : undefined;
       const commentURL = `https://github.com/${worker.full_name}/pull/${row.number}#issuecomment-${s.summary!.id}`;
-      await reply(labels ? labels.followup.replace(/\{(link|revision)\}/g, (_, key) =>
-        key === 'link' ? `[${roundTitle() || labels.first_comment}](${commentURL})` : '`' + s.head + '`') : `The follow-up review of \`${s.head}\` ${job.job.status === 'completed' ? 'is complete' : 'could not complete'}. The [review comment](https://github.com/${worker.full_name}/pull/${row.number}#issuecomment-${s.summary!.id}) contains the latest result.`);
+      await reply(job.job.status !== 'completed' ? `The [follow-up review](${reviewLink(job.job.id)}) of \`${s.head}\` could not complete.` : labels ? labels.followup.replace(/\{(link|revision)\}/g, (_, key) =>
+        key === 'link' ? `[${roundTitle() || labels.first_comment}](${commentURL})` : '`' + s.head + '`') : `The follow-up review of \`${s.head}\` is complete. The [review comment](${commentURL}) contains the latest result.`);
       message.state.done = true; await saveMessage(message);
     } else if (note) {
       await reply(`I’m reviewing \`${s.head}\` again with your note added to the review context. I’ll update this reply and the review comment when the review finishes.`);
     } else {
-      await reply(`I’m checking the latest commit, \`${s.head}\`. New pushes also trigger a review automatically. I’ll update this reply and the review comment when the review finishes.`);
+      await reply(`I’m checking the latest commit, \`${s.head}\`. I’ll update this reply and the review comment when the review finishes.`);
     }
   }
 
@@ -300,6 +330,9 @@ export async function advancePull(row: Workflow, worker: Binding, github: PullGi
     await guardBinding();
     if (!worker.automatic) return null;
     if (isIgnoredAuthor(current.author, worker.ignored_authors)) return 1000;
+    const shouldPause = () => !s.manualAdmission && !s.admitting && limitReached();
+    if (shouldPause()) { await publishLimitNotice(); return null; }
+    await ensureQueuedComment();
     let indexNote = 'Repository index ready.';
     if (services.prepareReviewIndex) {
       indexNote = await services.prepareReviewIndex(row, worker, save);
@@ -318,6 +351,7 @@ export async function advancePull(row: Workflow, worker: Binding, github: PullGi
         await save();
         await guard();
         if (!worker.automatic) return null;
+        if (shouldPause()) { await publishLimitNotice(); return null; }
         await services.admitIndex(row.organization_id, worker.subject, row.repository_id, s.index);
         index = await services.enqueueIndex(worker, s.index, worker.subject, false);
       }
@@ -330,6 +364,7 @@ export async function advancePull(row: Workflow, worker: Binding, github: PullGi
     if (s.check?.job !== admissionCheck) await publish(`## Inkspect · Review queued\n\n${indexNote} Reviewing commit \`${s.head}\`.`);
     await guard();
     if (!worker.automatic) return null;
+    if (shouldPause()) { await publishLimitNotice(); return null; }
     // Freeze the notes before the first attempt: an uncertain admission retries
     // with the identical request, so the engine and billing deduplicate it.
     s.admitting = true; await save();
@@ -338,7 +373,8 @@ export async function advancePull(row: Workflow, worker: Binding, github: PullGi
         { repository_id: Number(row.repository_id), number: row.number, base_tip: s.base, head: s.head, ...(s.rerun ? (s.reuseCheck ? { retry_of: s.rerun } : { rerun_of: s.rerun }) : {}),
           ...(s.notes?.length ? { review_notes: s.notes } : {}) }, claims, services.engineRequest);
       if (!job || !/^J-[a-f0-9]{32}$/.test(job.job.id)) throw new Error('Invalid review receipt');
-      s.job = job.job.id; delete s.admitting; delete s.notes; await save();
+      if (!s.manualAdmission) s.automaticRounds++;
+      s.job = job.job.id; delete s.manualAdmission; delete s.admitting; delete s.notes; await save();
     } catch (error) {
       if (error instanceof ReviewError && [400, 402, 403, 409].includes(error.status)) {
         delete s.admitting; await save();
@@ -401,39 +437,54 @@ export async function advancePull(row: Workflow, worker: Binding, github: PullGi
     const report = reportBody(result.report);
     const deliveries = s.findings ??= {};
     const lines = await github.changedLines();
-    const inline = result.report.findings.flatMap(finding => {
+    const candidates = result.report.findings.map(finding => {
       const body = result.report.presentation?.github_findings?.[finding.id] ?? '';
       const anchor = findingAnchor(lines.get(finding.location.path), finding.location, /^`{3,}suggestion\s*$/m.test(body));
-      return anchor ? [{ finding, anchor }] : [];
+      return { finding, anchor };
     });
-    const pending = inline.filter(({ finding }) => !deliveries[finding.id]);
+    const pending = candidates.filter(({ finding }) => !deliveries[finding.id]);
     const followup: FollowupReport = result.report;
     const resolving = complete && (followup.resolved_findings?.length ?? 0) > 0 &&
       (job.snapshot as { base_ref?: string }).base_ref === current.baseRef && !!current.baseRef;
-    const threads = pending.length || resolving ? await github.findingThreads(row.id, resolving) : [];
+    let threads = pending.length || resolving ? await github.findingThreads(row.id, resolving) : [];
+    if (threads.length && services.dismissedThreads) {
+      const dismissed = await services.dismissedThreads(row, github);
+      threads = threads.filter(thread => !dismissed.has(thread.id));
+    }
     const usedThreads = new Set(Object.values(deliveries).map(delivery => delivery.continued));
-    for (const { finding, anchor } of inline) {
-      if (!deliveries[finding.id]) {
+    // Reserve exact anchors first. A moved match must be unique in both directions.
+    for (const allowMoved of [false, true]) {
+      const proposed = pending.filter(({finding}) => !deliveries[finding.id]).map(({finding,anchor}) => {
+        const start = anchor?.start_line ?? anchor?.line ?? finding.location.start_line;
         const prior = originalThread(threads.filter(thread => !usedThreads.has(thread.id)), job.job.id,
-          { id: finding.id, location: { path: finding.location.path, start_line: anchor.start_line ?? anchor.line } }, findingBody(result.report, finding.id));
-        if (prior) usedThreads.add(prior.id);
-        deliveries[finding.id] = prior ? { continued: prior.id } : {};
+          { id: finding.id, location: { path: finding.location.path, start_line: start } }, findingBody(result.report, finding.id),
+          allowMoved ? lineScope(lines.get(finding.location.path), start) : undefined);
+        return {finding,prior};
+      });
+      for (const {finding,prior} of proposed) {
+        if (prior && proposed.filter(match => match.prior?.id === prior.id).length === 1) {
+          usedThreads.add(prior.id);
+          deliveries[finding.id] = {continued:prior.id};
+        } else if (allowMoved) deliveries[finding.id] = {};
       }
     }
     // Freeze the publication plan before the first write. Replaying this job
     // must not create a new comment if someone subsequently resolves a thread.
     if (pending.length) await save();
     try {
-      for (const { finding, anchor } of inline) {
-        const delivery = deliveries[finding.id];
-        if (delivery.continued) continue;
-        await github.deliver(delivery, `<!-- inkspect:finding:${row.id}:${s.job}:${finding.id} -->`, findingBody(result.report, finding.id), 'inline', save, guard,
-          { commit_id: s.head, path: finding.location.path, ...anchor });
-      }
+      const entries = candidates.flatMap(({finding,anchor}) => anchor && !deliveries[finding.id].continued ? [{
+        delivery: deliveries[finding.id], marker: `<!-- inkspect:finding:${row.id}:${s.job}:${finding.id} -->`,
+        body: findingBody(result.report, finding.id), anchor: { path: finding.location.path, ...anchor },
+      }] : []);
+      if (entries.length) await github.deliverReview(entries, s.head!, save, guard);
     } finally {
       // Link only confirmed deliveries. On a rejected/uncertain inline post
       // the summary still contains the full finding while the worker retries.
-      await publishSummary(linkedFindingSummary(report, result.report.findings, deliveries,
+      const continued = Object.values(deliveries).filter(delivery => delivery.continued).length;
+      const counts = labels && labels.findings !== englishPublicationLabels.findings
+        ? `${labels.findings} (${result.report.findings.length}) · ${labels.continued} (${continued})`
+        : `${result.report.findings.length - continued} new · ${continued} continuing`;
+      await publishSummary(counts + '\n\n' + linkedFindingSummary(report, result.report.findings, deliveries,
         `https://github.com/${worker.full_name}/pull/${row.number}`, result.report.presentation?.github_findings ?? {}, labels), s.job);
     }
     if (resolving) {
@@ -444,8 +495,13 @@ export async function advancePull(row: Workflow, worker: Binding, github: PullGi
       }
       await publishResolutions(github, followup, threads, s.resolutions ??= {}, save, guard);
     }
-    if (s.progress) await publish(completedNotice());
+    if (s.progress?.id) {
+      // Finish a progress comment left by an older worker once.
+      await github.deliver(s.progress, `<!-- inkspect:progress:${row.id} -->`, completedNotice(), 'issue', save, guard);
+      delete s.progress;
+    }
     s.published = s.job; await save();
+    if (worker.automatic && limitReached()) await publishLimitNotice();
     // One more pass completes acknowledgments and starts any waiting request.
     return deferred || messages.some(m => m.state.requested && !m.state.done && !m.state.ignored) ? 1000 : retryCheck ? 30_000 : null;
   }
@@ -456,6 +512,7 @@ export async function advancePull(row: Workflow, worker: Binding, github: PullGi
     await publish(notice ? `## Inkspect · ${notice.title}\n\n${notice.summary}` : job.job.status === 'failed' && job.job.error_code === INVALID_IGNORE
       ? `## Inkspect · Review failed\n\nThe \`.inkspectignore\` file on the base branch is invalid, so the review did not run. Fix it on the base branch, update this pull request from that branch, then comment \`${reviewCommand}\`. See ${ignoreDocs}.`
       : `## Inkspect · Review ${job.job.status === 'cancelled' ? 'cancelled' : 'failed'}\n\nThe review did not finish. Check the [review in Inkspect](${reviewLink(s.job)}), then comment \`${reviewCommand}\` to retry.`);
+    if (worker.automatic && limitReached()) await publishLimitNotice();
     return deferred || messages.some(m => m.state.requested && !m.state.done && !m.state.ignored) ? 1000 : retryCheck ? 30_000 : null;
   }
   if (job.job.status === 'queued' || job.job.status === 'paused') {
@@ -479,7 +536,8 @@ export async function advancePull(row: Workflow, worker: Binding, github: PullGi
 }
 
 async function bindingFor(tx: PoolClient, row: Pick<Workflow, 'organization_id' | 'repository_id' | 'connection_id' | 'installation_id'>): Promise<Binding | undefined> {
-  return (await tx.query<Binding>(`SELECT w.*,m."userId" AS subject,coalesce(s.automatic,true) AS automatic,coalesce(s.check_threshold,'P0') AS check_threshold,coalesce(s.ignored_authors,'{}'::text[]) AS ignored_authors
+  return (await tx.query<Binding>(`SELECT w.*,m."userId" AS subject,coalesce(s.automatic,true) AS automatic,
+    coalesce(s.automatic_round_limit,${defaultAutomaticRoundLimit}) AS automatic_round_limit,coalesce(s.check_threshold,'P0') AS check_threshold,coalesce(s.ignored_authors,'{}'::text[]) AS ignored_authors
     FROM api_repository_worker w JOIN "githubConnection" c ON c.id=w.connection_id AND c."organizationId"=w.organization_id AND c."installationId"=w.installation_id::text
     JOIN "githubRepositoryClaim" claim ON claim."organizationId"=w.organization_id AND claim."repositoryId"=w.repository_id
     JOIN member m ON m."organizationId"=w.organization_id AND m."userId"=claim."accountId"
@@ -492,7 +550,7 @@ async function bindingFor(tx: PoolClient, row: Pick<Workflow, 'organization_id' 
 
 // Claim with a timestamp fence. A webhook or another worker can invalidate an
 // in-flight read without letting its older snapshot overwrite the newer one.
-export async function refreshFindingThreads(signal: AbortSignal, pool = database()) {
+export async function refreshFindingThreads(signal: AbortSignal, pool = database(), syncReplies?: WorkflowServices['syncThreadReplies']) {
   const tx = await pool.connect();
   try {
     const row = (await tx.query<Workflow & { lease: string }>(`UPDATE api_pull_request_workflow
@@ -511,6 +569,7 @@ export async function refreshFindingThreads(signal: AbortSignal, pool = database
     await tx.query(`UPDATE api_pull_request_workflow SET resolved_threads=$3::jsonb,
       thread_sync_due=now()+interval '1 hour' WHERE id=$1 AND thread_sync_due=$2`,
       [row.id,row.lease,JSON.stringify(resolved)]);
+    if (syncReplies && worker.automatic) await syncReplies(row, github);
     return true;
   } finally { tx.release(); }
 }
@@ -594,6 +653,7 @@ export async function processPullRequest(signal: AbortSignal, services: Workflow
             const live = await bindingFor(tx, row);
             if (!live || live.subject !== worker.subject) throw new Error('Repository connection changed');
             worker.automatic = live.automatic;
+            worker.automatic_round_limit = live.automatic_round_limit;
             worker.check_threshold = live.check_threshold;
             worker.ignored_authors = live.ignored_authors;
           };

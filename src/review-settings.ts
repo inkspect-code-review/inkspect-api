@@ -3,6 +3,8 @@ import { organizationAccess } from "@inkspect/core/lib/organization-access";
 import { readReviewJSON, ReviewError, reviewJSON, reviewFailure } from "@inkspect/core/lib/review-access";
 import { database } from "./database";
 
+export const defaultAutomaticRoundLimit = 20;
+
 export const checkThresholds = ['P0', 'P1', 'P2', 'P3'] as const;
 export type CheckThreshold = typeof checkThresholds[number];
 
@@ -83,6 +85,23 @@ export async function saveIgnoredAuthors(organization: string, user: string, aut
   } catch (error) { await tx.query('ROLLBACK'); throw error; } finally { tx.release(); }
 }
 
+export async function automaticRoundLimit(organization: string): Promise<number> {
+  const result = await database().query('SELECT automatic_round_limit FROM api_review_settings WHERE organization_id=$1', [organization]);
+  return result.rows[0]?.automatic_round_limit ?? defaultAutomaticRoundLimit;
+}
+
+async function saveAutomaticRoundLimit(organization: string, user: string, limit: number) {
+  // Wake paused PRs and fence active workers against sleeping on an outdated limit.
+  await database().query(`WITH changed AS (
+    INSERT INTO api_review_settings(organization_id,updated_by,automatic_round_limit) VALUES($1,$2,$3)
+    ON CONFLICT(organization_id) DO UPDATE SET automatic_round_limit=excluded.automatic_round_limit,
+      updated_by=excluded.updated_by,updated_at=clock_timestamp()
+    RETURNING organization_id
+  ) UPDATE api_pull_request_workflow w SET wake_at=clock_timestamp(),next_run_at=clock_timestamp()
+    FROM changed WHERE w.organization_id=changed.organization_id AND (w.next_run_at IS NOT NULL OR
+      (w.state ? 'limitNotice' AND NOT (w.state ? 'job') AND ($3=0 OR (w.state->>'automaticRounds')::integer < $3)))`, [organization,user,limit]);
+}
+
 export async function automaticReviews(organization: string) {
   return (await database().query('SELECT automatic FROM api_review_settings WHERE organization_id=$1', [organization])).rows[0]?.automatic ?? true;
 }
@@ -114,17 +133,23 @@ export async function saveAutomaticFix(organization: string, user: string, enabl
   } catch(error) { await tx.query('ROLLBACK'); throw error; } finally { tx.release(); }
 }
 
-export async function reviewSettings(request: Request, auth: Auth, services = { automaticReviews, saveAutomaticReviews, automaticFix, saveAutomaticFix, ignoredAuthors, saveIgnoredAuthors, checkThreshold, saveCheckThreshold, reviewPresentationSettings, saveDiagramDirection, saveReviewLanguage }) {
+export async function reviewSettings(request: Request, auth: Auth, services = { automaticRoundLimit, saveAutomaticRoundLimit, automaticReviews, saveAutomaticReviews, automaticFix, saveAutomaticFix, ignoredAuthors, saveIgnoredAuthors, checkThreshold, saveCheckThreshold, reviewPresentationSettings, saveDiagramDirection, saveReviewLanguage }) {
   try {
     const access = await organizationAccess(request, auth);
-    const response = async () => reviewJSON({ automatic: await services.automaticReviews(access.organizationId), auto_fix: (await services.automaticFix(access.organizationId)).auto_fix, ignored_authors: await services.ignoredAuthors(access.organizationId), check_threshold: await services.checkThreshold(access.organizationId), ...await services.reviewPresentationSettings(access.organizationId), can_manage: access.canManage });
+    const response = async () => reviewJSON({ automatic_round_limit: await services.automaticRoundLimit(access.organizationId), automatic: await services.automaticReviews(access.organizationId), auto_fix: (await services.automaticFix(access.organizationId)).auto_fix, ignored_authors: await services.ignoredAuthors(access.organizationId), check_threshold: await services.checkThreshold(access.organizationId), ...await services.reviewPresentationSettings(access.organizationId), can_manage: access.canManage });
     if (request.method === 'GET') return await response();
     if (request.method !== 'POST') throw new ReviewError(405, 'Method not allowed.');
     if (!access.canManage) throw new ReviewError(403, 'Only workspace owners and admins can change review automation.');
     const body = await readReviewJSON(request);
     const keys = Object.keys(body);
-    if (keys.length !== 1 || !['automatic','auto_fix','ignored_authors','check_threshold','diagram_direction','review_language'].includes(keys[0])) throw new ReviewError(400, 'Choose one review automation setting to update.');
+    if (keys.length !== 1 || !['automatic','auto_fix','ignored_authors','check_threshold','automatic_round_limit','diagram_direction','review_language'].includes(keys[0])) throw new ReviewError(400, 'Choose one review automation setting to update.');
     if (keys[0] === 'ignored_authors') await services.saveIgnoredAuthors(access.organizationId, access.user.id, normalizeIgnoredAuthors(body.ignored_authors));
+    else if (keys[0] === 'automatic_round_limit') {
+      const limit = body.automatic_round_limit;
+      if (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 0 || limit > 2147483647)
+        throw new ReviewError(400, 'Enter a whole number of rounds, or 0 for unlimited reviews.');
+      await services.saveAutomaticRoundLimit(access.organizationId, access.user.id, limit);
+    }
     else if (keys[0] === 'review_language') {
       const language = body.review_language;
       if (language !== 'english' && language !== 'pull_request') throw new ReviewError(400, 'Choose English or the pull request language.');

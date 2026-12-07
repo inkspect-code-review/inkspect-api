@@ -22,15 +22,16 @@ const checkOutputs = {
   cancelled: ['Review cancelled', 'Review of this revision stopped.'],
 } as const;
 export type PullSnapshot = { head: string; base: string; baseRef: string; open: boolean; draft: boolean; title?: string; author?: string };
-type Comment = { id: number; body: string; user?: { type: string; login?: string }; performed_via_github_app?: { id: number }; issue_url?: string; in_reply_to_id?: number; path?: string; line?: number };
+export type PublishedComment = { updated_at?: string; created_at?: string; id: number; body: string; user?: { type: string; login?: string }; performed_via_github_app?: { id: number }; issue_url?: string; in_reply_to_id?: number; path?: string; line?: number };
 
-export type FindingThread = { id: number; nodeId?: string; originalHead?: string; outdated?: boolean; job: string; finding: string; path: string; line: number; body: string };
+export type ReviewEntry = { marker: string; body: string; delivery: Delivery; anchor: { path: string; line: number; side: string; start_line?: number; start_side?: string } };
+export type FindingThread = { id: number; nodeId?: string; originalHead?: string; outdated?: boolean; scope?: string; job: string; finding: string; path: string; line: number; body: string };
 const threadQuery = `query FindingThreads($owner: String!, $repo: String!, $number: Int!, $cursor: String, $history: Boolean!) {
   repository(owner: $owner, name: $repo) { pullRequest(number: $number) {
     reviewThreads(first: 50, after: $cursor) {
       pageInfo { hasNextPage endCursor }
       nodes { id isResolved isOutdated diffSide path line startLine originalLine originalStartLine
-        comments(first: 1) { nodes { fullDatabaseId body originalCommit @include(if: $history) { oid } author { __typename login } replyTo { id } } }
+        comments(first: 1) { nodes { fullDatabaseId body diffHunk originalCommit @include(if: $history) { oid } author { __typename login } replyTo { id } } }
       }
     }
   } }
@@ -130,7 +131,7 @@ export class PullGitHub {
     const access = await this.request(`${this.root}/collaborators/${encodeURIComponent(sender)}/permission`);
     return ['admin', 'maintain', 'write'].includes(access.permission) || access.user?.permissions?.push === true;
   }
-  owns(comment: Comment) {
+  owns(comment: PublishedComment) {
     if (comment.user?.type !== 'Bot') return false;
     if (comment.performed_via_github_app) return String(comment.performed_via_github_app.id) === String(this.worker.app_id);
     // Inline comments may identify the installation's bot only by its account.
@@ -167,12 +168,16 @@ export class PullGitHub {
         const root = thread.comments.nodes[0];
         // Continuing findings are matched on their first line, including older single-line comments.
         const line = thread.isOutdated ? thread.originalStartLine ?? thread.originalLine : thread.startLine ?? thread.line;
-        if (thread.isResolved || (thread.isOutdated && !includeOutdated) || thread.diffSide !== 'RIGHT' || !Number.isInteger(line) ||
+        if (thread.isResolved || thread.diffSide !== 'RIGHT' || !Number.isInteger(line) ||
             !root || root.replyTo || root.author?.__typename !== 'Bot' || !this.appSlug || root.author.login.toLowerCase().replace(/\[bot\]$/, '') !== this.appSlug) continue;
         const marker = /^<!-- inkspect:finding:([^:\s]+):([^:\s]+):([^:\s]+) -->\r?\n/.exec(root.body);
         const id = Number(root.fullDatabaseId);
         if (marker?.[1] === workflow && Number.isSafeInteger(id) && id > 0) {
-          threads.push({ id, nodeId: thread.id, originalHead: root.originalCommit?.oid, outdated: thread.isOutdated, job: marker[2], finding: marker[3], path: thread.path, line, body: root.body.slice(marker[0].length) });
+          const originalLine = thread.originalStartLine ?? thread.originalLine;
+          const scope = root.diffHunk && Number.isInteger(originalLine)
+            ? patchRightLines(root.diffHunk).scopes.get(originalLine) : undefined;
+          if (thread.isOutdated && !includeOutdated && !scope) continue;
+          threads.push({ id, nodeId: thread.id, originalHead: root.originalCommit?.oid, outdated: thread.isOutdated, scope, job: marker[2], finding: marker[3], path: thread.path, line, body: root.body.slice(marker[0].length) });
         }
       }
       if (!connection.pageInfo.hasNextPage) return threads.sort((a, b) => a.id - b.id);
@@ -220,15 +225,53 @@ export class PullGitHub {
     }
     throw new Error('GitHub pagination limit');
   }
+  async deliverReview(entries: ReviewEntry[], head: string, save: () => Promise<void>, guard: () => Promise<void>) {
+    const pending = entries.filter(entry => !entry.delivery.id);
+    if (!pending.length) return;
+    const pull = this.root + '/pulls/' + this.number;
+    const recover = (rows: PublishedComment[]) => {
+      const byMarker = new Map(rows.filter(row => !row.in_reply_to_id && this.owns(row) && Number.isSafeInteger(row.id) && row.id > 0)
+        .map(row => [row.body.split('\n', 1)[0], row.id]));
+      for (const { marker, delivery } of pending) {
+        const id = byMarker.get(marker);
+        if (id) { delivery.id = id; delivery.sending = false; }
+      }
+    };
+    // Also adopt individually published roots from workers upgraded mid-review.
+    recover(await this.list(pull + '/comments'));
+    await save();
+    const missing = pending.filter(entry => !entry.delivery.id);
+    if (!missing.length) return;
+    if (missing.some(entry => entry.delivery.sending)) throw new Error('review_creation_uncertain');
+    const comments = missing.map(({marker, body, anchor}) => ({...anchor, body: marker + '\n' + body}));
+    await guard();
+    for (const entry of missing) entry.delivery.sending = true;
+    await save();
+    let review;
+    try {
+      review = await this.request(pull + '/reviews', 'POST', { event: 'COMMENT', commit_id: head,
+        body: `Inkspect · ${missing.length} inline finding${missing.length === 1 ? '' : 's'}`, comments });
+    } catch (error) {
+      if (error instanceof GitHubFailure && [401,403,404,422,429].includes(error.status)) {
+        for (const entry of missing) entry.delivery.sending = false;
+        await save();
+      }
+      throw error;
+    }
+    if (!Number.isSafeInteger(review.id) || review.id < 1) throw new Error('Invalid review receipt');
+    recover(await this.list(pull + '/reviews/' + review.id + '/comments'));
+    await save();
+    if (missing.some(entry => !entry.delivery.id)) throw new Error('review_creation_uncertain');
+  }
   async inlineParent(id: number) {
-    const rows: Comment[] = await this.list(`${this.root}/pulls/${this.number}/comments`);
+    const rows: PublishedComment[] = await this.list(`${this.root}/pulls/${this.number}/comments`);
     return rows.find(row => row.id === id && this.owns(row));
   }
   // The send intent is durable before POST. After a lost response, recover only
   // an app-owned marker on this PR. An uncertain POST is never blindly repeated.
   async deliver(delivery: Delivery, marker: string, body: string, kind: 'issue' | 'inline',
     save: () => Promise<void>, guard: () => Promise<void>, extra: Record<string, unknown> = {},
-    mode: 'update' | 'first-resolution' = 'update') {
+    mode: 'update' | 'first-resolution' = 'update', beforeEdit?: (comment: PublishedComment) => Promise<void>) {
     const listPath = `${this.root}/${kind === 'issue' ? 'issues' : 'pulls'}/${this.number}/comments`;
     const itemPath = `${this.root}/${kind === 'issue' ? 'issues' : 'pulls'}/comments`;
     // A verification reply records the first review that confirmed the repair.
@@ -237,7 +280,7 @@ export class PullGitHub {
     if (once && (kind !== 'inline' || !Number.isSafeInteger(extra.reply_to))) throw new Error('Missing resolution thread');
     if (once && delivery.id) return;
     if (!delivery.id) {
-      const rows: Comment[] = await this.list(listPath);
+      const rows: PublishedComment[] = await this.list(listPath);
       const old = rows.find(row => {
         if (!this.owns(row)) return false;
         if (!once) return row.body?.startsWith(marker + '\n');
@@ -252,7 +295,7 @@ export class PullGitHub {
     const content = `${marker}\n${body}`;
     if (delivery.id) {
       if (delivery.body === content) return;
-      let old: Comment | undefined;
+      let old: PublishedComment | undefined;
       try { old = await this.request(`${itemPath}/${delivery.id}`); }
       catch (error) {
         if (!(error instanceof GitHubFailure) || error.status !== 404) throw error;
@@ -263,6 +306,8 @@ export class PullGitHub {
       }
       if (old) {
         if (!this.owns(old) || !old.body?.startsWith(marker + '\n')) throw new Error('Comment ownership mismatch');
+        if (old.body === content) { delivery.body = content; await save(); return; }
+        await beforeEdit?.(old);
         await guard();
         await this.request(`${itemPath}/${delivery.id}`, 'PATCH', { body: content });
       }
@@ -270,7 +315,7 @@ export class PullGitHub {
     if (!delivery.id) {
       await guard();
       delivery.sending = true; await save();
-      let created: Comment;
+      let created: PublishedComment;
       try {
         const { reply_to, ...fields } = extra;
         created = await this.request(reply_to ? `${listPath}/${reply_to}/replies` : listPath, 'POST', { body: content, ...fields });
@@ -291,15 +336,29 @@ export class PullGitHub {
   }
 }
 
+// A type name or a call expression alone cannot identify the containing method.
+function functionScope(source: string) {
+  const declaration = source.trim();
+  if (/^(?:if|else|for|while|switch|catch|return|throw|new|await)\b/.test(declaration)) return;
+  if (/^(?:(?:[\w$<>[\].?,:]+)\s+)*[A-Za-z_$][\w$]*\s*\([^()]*\)\s*(?::\s*[\w$<>[\].?, ]+)?\s*\{\s*$/.test(declaration) ||
+      /^(?:(?:public|private|internal|open|protected|static|final|override|mutating|async|export|default|pub|unsafe|suspend|inline)\s+)*(?:func|fn|def|fun|function)\s+[A-Za-z_$][\w$]*\s*[<(]/.test(declaration) ||
+      /^(?:export\s+)?(?:const|let)\s+[A-Za-z_$][\w$]*\s*=\s*(?:async\s+)?\([^)]*\)\s*=>/.test(declaration)) return declaration;
+}
+export function lineScope(lines: Set<number> | undefined, line: number) {
+  return lines instanceof PatchLines ? lines.scopes.get(line) : undefined;
+}
+
 class PatchLines extends Set<number> {
   // An unchanged blank line can be adjacent to a single changed line in its
   // hunk. Otherwise a prose finding at that coordinate belongs in the report.
+  readonly scopes = new Map<number, string>();
   readonly blankContext = new Map<number, number | undefined>();
 }
 
 export function patchRightLines(patch: string) {
   const lines = new PatchLines();
   let right = 0;
+  let scope: string | undefined;
   const additions = new Set<number>();
   const blanks: number[] = [];
   function finishHunk() {
@@ -312,10 +371,16 @@ export function patchRightLines(patch: string) {
   }
   for (const line of patch.split('\n')) {
     const hunk = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
-    if (hunk) { finishHunk(); right = Number(hunk[1]); continue; }
+    if (hunk) { finishHunk(); right = Number(hunk[1]); scope = functionScope(line.slice(hunk[0].length)); continue; }
     if (right < 1 || !(line.startsWith('+') || line.startsWith(' '))) continue;
     if (line.startsWith('+') && line.slice(1).trim()) additions.add(right);
     if (line.startsWith(' ') && !line.trim()) blanks.push(right);
+    const code = line.slice(1);
+    const declaration = functionScope(code);
+    if (declaration) scope = declaration;
+    else if (/^\s*(?:(?:public|private|export|final)\s+)*(?:class|struct|interface|enum|impl|extension)\s+/.test(code)) scope = undefined;
+    else if (/^\s*}\s*;?\s*$/.test(code) && code.trimStart() === code) scope = undefined;
+    if (scope) lines.scopes.set(right, scope);
     lines.add(right++);
   }
   finishHunk();

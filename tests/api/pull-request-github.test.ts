@@ -1,11 +1,11 @@
-import { linkedFindingSummary } from '../../src/continuing-findings';
+import { linkedFindingSummary, originalThread } from '../../src/continuing-findings';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { generateKeyPairSync } from 'node:crypto';
 import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { findingAnchor, patchRightLines, PullGitHub, type Delivery, type ReviewCheck } from "../../src/pull-request-github";
+import { GitHubFailure, findingAnchor, lineScope, patchRightLines, PullGitHub, type Delivery, type ReviewCheck } from "../../src/pull-request-github";
 import type { Worker } from "../../src/repository-store";
 
 test('GitHub comment delivery recovers an ambiguous POST, reuses its ID and refuses foreign comments', async t => {
@@ -81,6 +81,63 @@ test('GitHub comment delivery recovers an ambiguous POST, reuses its ID and refu
     assert.equal(guarded, true);
     assert.equal(state.body, `${marker}\nReplacement after deletion`);
   } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test('a grouped review recovers only app-owned root receipts after losing the create response', async () => {
+  const head = 'a'.repeat(40);
+  const entries = [1,2].map(n => ({ marker: `<!-- inkspect:finding:workflow:job:f${n} -->`,
+    delivery: {} as Delivery, body: 'Finding '+n, anchor: {path:'app.ts',line:n,side:'RIGHT'} }));
+  const roots = entries.map((entry,i) => ({ id:100+i,body:entry.marker+'\n'+entry.body,user:{type:'Bot',login:'review[bot]'} }));
+  let posts = 0, visible = false, savedIntent = false;
+  const github: PullGitHub = Object.assign(Object.create(PullGitHub.prototype), {
+    worker:{full_name:'team/repo'},number:5,appSlug:'review',
+    list: async () => [...roots.map(root => ({...root,user:{type:'User',login:'review'}})),
+      {...roots[0],id:90,in_reply_to_id:2}, ...(visible ? roots : [])],
+    request: async (path:string,method:string,payload:Record<string,unknown>) => {
+      assert.equal(path,'/repos/team/repo/pulls/5/reviews'); assert.equal(method,'POST');
+      assert.equal(payload.event,'COMMENT'); assert.equal(payload.commit_id,head);
+      assert.deepEqual(payload.comments,entries.map((entry,i)=>({...entry.anchor,body:roots[i].body})));
+      assert.ok(savedIntent); posts++; throw new Error('lost response');
+    },
+  });
+  const send = () => github.deliverReview(entries,head,async()=>{savedIntent=entries.every(e=>e.delivery.sending);},async()=>{});
+  await assert.rejects(send,/lost response/);
+  await assert.rejects(send,/uncertain/);
+  visible=true; await send(); await send();
+  assert.equal(posts,1); assert.deepEqual(entries.map(e=>e.delivery.id),[100,101]);
+});
+
+test('a rejected grouped review retries once and links each submitted comment by marker',async () => {
+  const head='b'.repeat(40);
+  const entries = [1,2].map(n => ({marker:`<!-- inkspect:finding:w:j:f${n} -->`,body:'diagnosis',delivery:{} as Delivery,
+    anchor:{path:'module.ts',side:'RIGHT',line:n+3,start_line:n,start_side:'RIGHT'}}));
+  let attempts=0;
+  const github: PullGitHub=Object.assign(Object.create(PullGitHub.prototype),{
+    worker:{full_name:'team/repo'},number:8,appSlug:'review',
+    request:async () => { if (++attempts===1) throw new GitHubFailure(422); return {id:123}; },
+    list:async (path:string) => path.endsWith('/reviews/123/comments') ? entries.map((entry,i)=>({
+      id:40+i,user:{type:'Bot',login:'review[bot]'},body:entry.marker+'\n'+entry.body,
+    })).reverse() : [],
+  });
+  const send=()=>github.deliverReview(entries,head,async()=>{},async()=>{});
+  await assert.rejects(send,/github_422/);
+  assert.ok(entries.every(e=>!e.delivery.sending));
+  await send(); await send();
+  assert.equal(attempts,2); assert.deepEqual(entries.map(e=>e.delivery.id),[40,41]);
+});
+
+test('moved findings require an unambiguous diagnosis in the same file and named code scope', () => {
+  const lines=patchRightLines('@@ -2 +8 @@ func refreshCache() {\n-old\n+new');
+  const scope=lineScope(lines,8);
+  assert.equal(scope,'func refreshCache() {');
+  const old={id:1,job:'previous',finding:'f1',path:'a.swift',line:2,outdated:true,scope,body:'The cache refresh overwrites the last valid result'};
+  const finding={id:'f2',location:{path:old.path,start_line:8}};
+  const match=(threads:typeof old[],body=old.body)=>originalThread(threads,'current',finding,body,scope);
+  assert.equal(match([old])?.id,1);
+  assert.equal(match([{...old,scope:'func invalidateCache() {'}]),undefined);
+  assert.equal(match([{...old,path:'b.swift'}]),undefined);
+  assert.equal(match([old],'A different defect'),undefined);
+  assert.equal(match([old,{...old,id:2}]),undefined);
 });
 
 test('check delivery recovers a lost create receipt and updates the app-owned check', async () => {
