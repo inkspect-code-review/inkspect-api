@@ -268,6 +268,33 @@ export class PullGitHub {
     const rows: PublishedComment[] = await this.list(`${this.root}/pulls/${this.number}/comments`);
     return rows.find(row => row.id === id && this.owns(row));
   }
+  async deliverReportReview(delivery: Delivery, marker: string, head: string, body: string,
+    save: () => Promise<void>, guard: () => Promise<void>) {
+    if (delivery.id) return;
+    const path = `${this.root}/pulls/${this.number}/reviews`;
+    const prior = (await this.list(path)).find(review => this.owns(review) && review.commit_id === head &&
+      review.state === 'COMMENTED' && review.body?.startsWith(marker + '\n'));
+    let receipt = prior;
+    if (!receipt) {
+      if (delivery.sending) throw new Error('review_creation_uncertain');
+      await guard();
+      delivery.sending = true;
+      await save();
+      try {
+        receipt = await this.request(path, 'POST', { event: 'COMMENT', commit_id: head, body: marker + '\n' + body });
+      } catch (error) {
+        if (error instanceof GitHubFailure && [401,403,404,422,429].includes(error.status)) {
+          delivery.sending = false;
+          await save();
+        }
+        throw error;
+      }
+    }
+    if (!Number.isSafeInteger(receipt.id) || receipt.id < 1) throw new Error('Invalid review receipt');
+    delivery.id = receipt.id;
+    delivery.sending = false;
+    await save();
+  }
   // The send intent is durable before POST. After a lost response, recover only
   // an app-owned marker on this PR. An uncertain POST is never blindly repeated.
   async deliver(delivery: Delivery, marker: string, body: string, kind: 'issue' | 'inline',

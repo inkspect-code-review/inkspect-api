@@ -28,7 +28,7 @@ export type ReviewNote = { author: string; body: string };
 // published: the completed job whose report is already on the pull request.
 export type WorkflowState = { automaticRounds?: number; manualAdmission?: boolean; limitNotice?: Delivery; round?: number; head?: string; base?: string; index?: string; indexHead?: string; job?: string; rerun?: string; stopped?: boolean;
   stickySummary?: boolean; reviewedHead?: string; check?: ReviewCheck; eyes?: boolean; summary?: Delivery; progress?: Delivery; findings?: Record<string, Delivery & { continued?: number }>; error?: string;
-  resolutions?: Record<string, ResolutionDelivery>; resolutionJob?: string; reportJob?: string;
+  resolutions?: Record<string, ResolutionDelivery>; resolutionJob?: string; reportJob?: string; reportReview?: Delivery & { job: string };
   lastCheckDelivery?: string; reuseCheck?: boolean; notes?: ReviewNote[]; admitting?: boolean; published?: string };
 export type Workflow = { id: string; organization_id: string; repository_id: string; connection_id: string;
   installation_id: string; number: number; github_rerequest?: { delivery: string; check: number; head: string; base: string; sender: string }; state: WorkflowState };
@@ -480,11 +480,11 @@ export async function advancePull(row: Workflow, worker: Binding, github: PullGi
     // Freeze the publication plan before the first write. Replaying this job
     // must not create a new comment if someone subsequently resolves a thread.
     if (pending.length) await save();
+    const entries = candidates.flatMap(({finding,anchor}) => anchor && !deliveries[finding.id].continued ? [{
+      delivery: deliveries[finding.id], marker: `<!-- inkspect:finding:${row.id}:${s.job}:${finding.id} -->`,
+      body: findingBody(result.report, finding.id), anchor: { path: finding.location.path, ...anchor },
+    }] : []);
     try {
-      const entries = candidates.flatMap(({finding,anchor}) => anchor && !deliveries[finding.id].continued ? [{
-        delivery: deliveries[finding.id], marker: `<!-- inkspect:finding:${row.id}:${s.job}:${finding.id} -->`,
-        body: findingBody(result.report, finding.id), anchor: { path: finding.location.path, ...anchor },
-      }] : []);
       if (entries.length) await github.deliverReview(entries, s.head!, save, guard);
     } finally {
       // Link only confirmed deliveries. On a rejected/uncertain inline post
@@ -495,6 +495,11 @@ export async function advancePull(row: Workflow, worker: Binding, github: PullGi
         : `${result.report.findings.length - continued} new · ${continued} continuing`;
       await publishSummary(counts + '\n\n' + linkedFindingSummary(report, result.report.findings, deliveries,
         `https://github.com/${worker.full_name}/pull/${row.number}`, result.report.presentation?.github_findings ?? {}, labels), s.job);
+    }
+    if (!entries.length) {
+      if (s.reportReview?.job !== job.job.id) s.reportReview = { job: job.job.id };
+      await github.deliverReportReview(s.reportReview!, `<!-- inkspect:review:${row.id}:${job.job.id} -->`, current.head,
+        completedNotice(), save, guard);
     }
     if (resolving) {
       if (s.resolutionJob !== s.job) {

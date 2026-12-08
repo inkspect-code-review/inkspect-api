@@ -83,6 +83,34 @@ test('GitHub comment delivery recovers an ambiguous POST, reuses its ID and refu
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
 
+test('a report-only review recovers the submitted review after a lost response', async () => {
+  const marker = '<!-- inkspect:review:workflow:job -->';
+  const head = 'a'.repeat(40);
+  const delivery: Delivery = {};
+  const receipt = { id: 45, user: {type:'Bot',login:'review[bot]'}, body: marker + '\nReport', commit_id: head, state:'COMMENTED' };
+  let visible = false, posts = 0, guards = 0;
+  const github: PullGitHub = Object.assign(Object.create(PullGitHub.prototype), {
+    worker: {full_name:'team/repo'}, number:1, appSlug:'review',
+    list: async () => [{...receipt, commit_id:'other'}, {...receipt, state:'PENDING'},
+      {...receipt, user:{type:'User',login:'review'}}, ...(visible ? [receipt] : [])],
+    request: async (path:string, method:string, payload:unknown) => {
+      assert.equal(path, '/repos/team/repo/pulls/1/reviews');
+      assert.equal(method, 'POST');
+      assert.deepEqual(payload, {event:'COMMENT',commit_id:head,body:receipt.body});
+      assert.ok(delivery.sending);
+      if (++posts === 1) throw new GitHubFailure(429);
+      throw new Error('lost response');
+    },
+  });
+  const send = () => github.deliverReportReview(delivery, marker, head, 'Report', async () => {}, async () => { guards++; });
+  await assert.rejects(send, /github_429/);
+  await assert.rejects(send, /lost response/);
+  await assert.rejects(send, /uncertain/);
+  visible = true;
+  await send(); await send();
+  assert.equal(guards, 2); assert.equal(posts, 2); assert.equal(delivery.id, receipt.id);
+});
+
 test('a grouped review recovers only app-owned root receipts after losing the create response', async () => {
   const head = 'a'.repeat(40);
   const entries = [1,2].map(n => ({ marker: `<!-- inkspect:finding:workflow:job:f${n} -->`,
