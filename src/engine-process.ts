@@ -6,7 +6,7 @@ import { mkdir, mkdtemp, readFile, writeFile, stat, rm } from 'node:fs/promises'
 import { join, resolve } from 'node:path';
 import type { HostConfig } from "./engine-contract";
 import type { ReviewReport } from "@inkspect/core/lib/review-types";
-import { appLogin } from "./pull-request-events";
+import { reviewCommandLogin } from "./pull-request-events";
 import { watchIndexProgress, type IndexProgress } from "./engine-index-progress";
 
 // Run-specific private journals are retained for crash reconciliation. Neither
@@ -24,7 +24,7 @@ export async function runRust(mode: 'review' | 'index' | 'index-slice' | 'index-
   args.push('--config', join(directory, 'host.json'), '--job', join(directory, 'job.json'), '--out', join(directory, 'report.json'));
   const env: NodeJS.ProcessEnv = { NODE_ENV: process.env.NODE_ENV ?? 'production', PATH: '/usr/local/bin:/usr/bin:/bin', INKSPECT_GITHUB_READ_TOKEN: token,
     INKSPECT_EMBEDDING_RATE_DIR: resolve(directory, '..', '.embedding-rate'),
-    INKSPECT_USAGE_FILE: join(directory, 'usage.jsonl'), INKSPECT_GITHUB_APP_SLUG: appLogin() };
+    INKSPECT_USAGE_FILE: join(directory, 'usage.jsonl'), INKSPECT_GITHUB_APP_SLUG: reviewCommandLogin() };
   if (reporting?.feed) env.INKSPECT_ERROR_FEED = reporting.feed;
   if (reporting?.webhookUrl) {
     env.INKSPECT_ERROR_WEBHOOK_URL = reporting.webhookUrl;
@@ -112,7 +112,7 @@ export async function renderStoredReport(report: ReviewReport): Promise<NonNulla
     await writeFile(input, JSON.stringify(report), { mode: 0o600 });
     await promisify(execFile)(process.env.INKSPECT_RUST_BINARY || '/usr/local/bin/inkspect-engine', ['render', '--report', input, '--out', output], {
       timeout: 15_000, maxBuffer: 4096,
-      env: { NODE_ENV: process.env.NODE_ENV ?? 'production', PATH: '/usr/local/bin:/usr/bin:/bin', INKSPECT_APP_ORIGIN: process.env.BETTER_AUTH_URL || 'https://app.inkspect.si', INKSPECT_GITHUB_APP_SLUG: appLogin() },
+      env: { NODE_ENV: process.env.NODE_ENV ?? 'production', PATH: '/usr/local/bin:/usr/bin:/bin', INKSPECT_APP_ORIGIN: process.env.BETTER_AUTH_URL || 'https://app.inkspect.si', INKSPECT_GITHUB_APP_SLUG: reviewCommandLogin() },
     });
     if ((await stat(output)).size > 8 * 1024 * 1024) throw new Error('Oversized engine presentation');
     const presentation = JSON.parse(await readFile(output, 'utf8'));

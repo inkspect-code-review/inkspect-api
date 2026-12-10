@@ -81,7 +81,7 @@ test('disabled automation queues only the addressed review and deduplicates rede
     assert.equal((await pool.query('SELECT id FROM api_pull_request_workflow')).rowCount, 0);
     const sender = { login: 'owner', type: 'User' };
     const request = parsePullEvent('issue_comment', { installation: { id: 7 }, repository: { id: 17, full_name: 'org/repo' },
-      action: 'created', issue: { number: 9, pull_request: {} }, sender, comment: { id: 123, user: sender, body: '@inkspectsi review' } });
+      action: 'created', issue: { number: 9, pull_request: {} }, sender, comment: { id: 123, user: sender, body: '@inkspectbot review' } });
     assert.ok(request);
     await Promise.all([enqueuePullEvent(request, pool), enqueuePullEvent(request, pool)]);
     assert.deepEqual((await pool.query('SELECT number FROM api_pull_request_workflow')).rows, [{ number: 9 }]);

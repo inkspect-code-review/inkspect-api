@@ -6,6 +6,8 @@ as appropriate. The package's `0.1.0` version is not a claim of a tagged release
 
 ## Unreleased
 
+- 2026-12-10 — Accept `@inkspectbot review` in pull request comments and show it in review instructions. Existing GitHub App mentions still work.
+
 - 2026-12-08 — Submit a GitHub review for completed reports with no new inline comments, including reviews with zero findings.
 
 - 2026-12-07 — Allow authorized PR review comments to start a manual review when automatic reviews are disabled.

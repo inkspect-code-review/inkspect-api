@@ -18,7 +18,7 @@ import { overviewSeverity, overviewSeverities } from "@inkspect/core/lib/review-
 import { originalThread, linkedFindingSummary } from "./continuing-findings";
 import { findingBody, reportBody, safeText, englishPublicationLabels, publicationLabels } from "./pull-request-report";
 import { INVALID_IGNORE, REVIEW_BUDGET_LIMIT, reviewBudgetNotice } from "./engine-contract";
-import { appLogin } from "./pull-request-events";
+import { reviewCommandLogin } from "./pull-request-events";
 import { isIgnoredAuthor, defaultAutomaticRoundLimit, checkThresholds, type CheckThreshold } from "./review-settings";
 
 const ignoreDocs = '[how `.inkspectignore` works](https://inkspect.si/inkspectignore)';
@@ -65,7 +65,7 @@ export async function advancePull(row: Workflow, worker: Binding, github: PullGi
     const limit = worker.automatic_round_limit ?? defaultAutomaticRoundLimit;
     return limit > 0 && s.automaticRounds! >= limit;
   };
-  const reviewCommand = `@${appLogin()} review again`;
+  const reviewCommand = `@${reviewCommandLogin()} review again`;
   const claims = { tenant: row.organization_id, subject: worker.subject, connection: row.connection_id,
     installation: Number(row.installation_id), repository: Number(row.repository_id) };
   const send = (path: string, method: 'GET' | 'POST' = 'GET', body?: object) => services.engineRequest(path, method, body, claims);
@@ -167,7 +167,7 @@ export async function advancePull(row: Workflow, worker: Binding, github: PullGi
   };
   const publishLimitNotice = async () => {
     const limit = worker.automatic_round_limit ?? defaultAutomaticRoundLimit;
-    const body = `This pull request has reached its limit of ${limit} automatic review ${limit === 1 ? 'round' : 'rounds'}. Automatic reviews are paused while work continues. When you’re ready for another review, comment \`@${appLogin()} review\`.`;
+    const body = `This pull request has reached its limit of ${limit} automatic review ${limit === 1 ? 'round' : 'rounds'}. Automatic reviews are paused while work continues. When you’re ready for another review, comment \`@${reviewCommandLogin()} review\`.`;
     await github.deliver(s.limitNotice ??= {}, `<!-- inkspect:round-limit:${row.id} -->`, body, 'issue', save, guard);
   };
   const completedNotice = () => `Review complete. [View the updated report](https://github.com/${worker.full_name}/pull/${row.number}#issuecomment-${s.summary!.id}).`;
@@ -210,7 +210,7 @@ export async function advancePull(row: Workflow, worker: Binding, github: PullGi
   const manualRequest = messages.some(m => m.intent === 'review' && !m.state.done && !m.state.ignored);
   const canAdmit = () => worker.automatic || s.manualAdmission === true;
   if (!canAdmit() && !manualRequest && !s.job) {
-    if (s.summary?.id) await publish(`## Inkspect · Automatic reviews disabled\n\nComment \`@${appLogin()} review\` to review the current commit.`);
+    if (s.summary?.id) await publish(`## Inkspect · Automatic reviews disabled\n\nComment \`@${reviewCommandLogin()} review\` to review the current commit.`);
     return null;
   }
   if (targetChanged) {
@@ -290,7 +290,7 @@ export async function advancePull(row: Workflow, worker: Binding, github: PullGi
     };
     if (message.intent === 'explain') {
       const explanation = parent?.body?.replace(/^<!--[^\n]*-->\n/, '');
-      await reply(explanation || `I review new commits while automatic reviews are active. Comment \`${reviewCommand}\` to request another review. Include @${appLogin()} when addressing me in a finding thread.`);
+      await reply(explanation || `I review new commits while automatic reviews are active. Comment \`${reviewCommand}\` to request another review. Include @${reviewCommandLogin()} when addressing me in a finding thread.`);
       message.state.done = true; await saveMessage(message); continue;
     }
     if (!message.state.eyes) {

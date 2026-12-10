@@ -27,8 +27,17 @@ export function appLogin(slug = process.env.GITHUB_APP_SLUG) {
   const name = (slug || '').trim().replace(/^"(.*)"$/, '$1').toLowerCase();
   return /^[a-z0-9][a-z0-9-]{0,99}$/.test(name) ? name : 'inkspectsi';
 }
+const standardReviewLogin = 'inkspectbot';
+export function reviewCommandLogin(login = appLogin()) {
+  return login === 'inkspectsi' ? standardReviewLogin : login;
+}
+
 // Removal also takes punctuation attached to the mention, as in "@app: check X".
-const mention = (login: string, flags = 'iu', suffix = '') => new RegExp(`(?<![\\p{L}\\p{N}_.\\-])@${login}(?:\\[bot\\])?(?![\\p{L}\\p{N}_\\-])${suffix}`, flags);
+const mention = (login: string, flags = 'iu', suffix = '') => {
+  // A custom installation accepts its own login alongside the standard command.
+  const alias = login === standardReviewLogin ? 'inkspectsi' : appLogin(login);
+  return new RegExp(`(?<![\\p{L}\\p{N}_.\\-])@(?:${standardReviewLogin}|${alias})(?:\\[bot\\])?(?![\\p{L}\\p{N}_\\-])${suffix}`, flags);
+};
 const commentParser = unified().use(remarkParse);
 function addressedProse(body: string) {
   const parts: string[] = [];
