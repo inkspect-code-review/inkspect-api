@@ -27,7 +27,7 @@ export type ReviewNote = { author: string; body: string };
 // notes: participant requests for the next admission, frozen while admitting.
 // published: the completed job whose report is already on the pull request.
 export type WorkflowState = { automaticRounds?: number; manualAdmission?: boolean; limitNotice?: Delivery; round?: number; head?: string; base?: string; index?: string; indexHead?: string; job?: string; rerun?: string; stopped?: boolean;
-  stickySummary?: boolean; reviewedHead?: string; check?: ReviewCheck; eyes?: boolean; summary?: Delivery; progress?: Delivery; findings?: Record<string, Delivery & { continued?: number }>; error?: string;
+  stickySummary?: boolean; summaryRequest?: string; reviewedHead?: string; check?: ReviewCheck; eyes?: boolean; summary?: Delivery; progress?: Delivery; findings?: Record<string, Delivery & { continued?: number }>; error?: string;
   resolutions?: Record<string, ResolutionDelivery>; resolutionJob?: string; reportJob?: string; completionReplyJob?: string; reportReview?: Delivery & { job: string };
   lastCheckDelivery?: string; reuseCheck?: boolean; notes?: ReviewNote[]; admitting?: boolean; published?: string };
 export type Workflow = { id: string; organization_id: string; repository_id: string; connection_id: string;
@@ -171,6 +171,7 @@ export async function advancePull(row: Workflow, worker: Binding, github: PullGi
     await github.deliver(s.limitNotice ??= {}, `<!-- inkspect:round-limit:${row.id} -->`, body, 'issue', save, guard);
   };
   const completedNotice = () => `Review complete. [View the updated report](https://github.com/${worker.full_name}/pull/${row.number}#issuecomment-${s.summary!.id}).`;
+  const repliesInSummary = (message: Message) => message.kind === 'issue' && s.summaryRequest === message.comment_id;
   if (!current.open || current.draft) {
     await stopCheck();
     s.stopped = true; await save();
@@ -189,7 +190,11 @@ export async function advancePull(row: Workflow, worker: Binding, github: PullGi
     if (!current.open) {
       for (const message of messages) {
         const delivery = message.state.delivery;
-        if (message.intent !== 'review' || message.state.done || message.state.ignored || !delivery?.id) continue;
+        if (message.intent !== 'review' || message.state.done || message.state.ignored) continue;
+        if (repliesInSummary(message)) {
+          message.state.done = true; await saveMessage(message); continue;
+        }
+        if (!delivery?.id) continue;
         const notice = reportJob && message.state.job === reportJob ? completedNotice() : stopped;
         await github.deliver(delivery, `<!-- inkspect:reply:${row.id}:${message.kind}:${message.comment_id} -->`, notice,
           message.kind, () => saveMessage(message), guard, message.kind === 'inline' ? { reply_to: Number(message.reply_to ?? message.comment_id) } : {});
@@ -316,10 +321,21 @@ export async function advancePull(row: Workflow, worker: Binding, github: PullGi
       }
       if (!job && (!s.admitting || !worker.automatic)) s.manualAdmission = true;
       if (note) s.notes = [...(s.notes ?? []), note];
+      if (!worker.automatic && message.kind === 'issue' && !s.summary && !message.state.delivery) {
+        s.summaryRequest ??= message.comment_id;
+      }
       await save();
       // Persist intent before starting; a crash cannot turn a duplicate delivery
       // into another attempt. Messages received during a run share that run.
       message.state.requested = true; await saveMessage(message);
+    }
+    if (repliesInSummary(message)) {
+      if (!s.summary?.id) await ensureQueuedComment();
+      if (job && message.state.job === job.job.id && terminal(job.job.status) &&
+          (job.job.status !== 'completed' || s.reportJob === job.job.id)) {
+        message.state.done = true; await saveMessage(message);
+      }
+      continue;
     }
     if (job && terminal(job.job.status) && message.state.job === job.job.id) {
       if (job.job.status === 'completed' && s.reportJob !== job.job.id) continue;
@@ -420,7 +436,7 @@ export async function advancePull(row: Workflow, worker: Binding, github: PullGi
     }
   };
   for (const message of messages) if (message.state.requested && !message.state.done && !message.state.ignored) {
-    if (message.intent === 'review' && message.state.delivery?.id && s.completionReplyJob !== s.job) {
+    if (message.intent === 'review' && (repliesInSummary(message) || message.state.delivery?.id) && s.completionReplyJob !== s.job) {
       s.completionReplyJob = s.job;
       await save();
     }
@@ -499,7 +515,7 @@ export async function advancePull(row: Workflow, worker: Binding, github: PullGi
       const counts = labels && labels.findings !== englishPublicationLabels.findings
         ? `${labels.findings} (${result.report.findings.length}) · ${labels.continued} (${continued})`
         : `${result.report.findings.length - continued} new · ${continued} continuing`;
-      await publishSummary(counts + '\n\n' + linkedFindingSummary(report, result.report.findings, deliveries,
+      await publishSummary((result.report.findings.length ? counts + '\n\n' : '') + linkedFindingSummary(report, result.report.findings, deliveries,
         `https://github.com/${worker.full_name}/pull/${row.number}`, result.report.presentation?.github_findings ?? {}, labels), s.job);
     }
     if (!entries.length && s.completionReplyJob !== job.job.id) {
