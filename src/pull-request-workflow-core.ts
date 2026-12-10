@@ -28,7 +28,7 @@ export type ReviewNote = { author: string; body: string };
 // published: the completed job whose report is already on the pull request.
 export type WorkflowState = { automaticRounds?: number; manualAdmission?: boolean; limitNotice?: Delivery; round?: number; head?: string; base?: string; index?: string; indexHead?: string; job?: string; rerun?: string; stopped?: boolean;
   stickySummary?: boolean; reviewedHead?: string; check?: ReviewCheck; eyes?: boolean; summary?: Delivery; progress?: Delivery; findings?: Record<string, Delivery & { continued?: number }>; error?: string;
-  resolutions?: Record<string, ResolutionDelivery>; resolutionJob?: string; reportJob?: string; reportReview?: Delivery & { job: string };
+  resolutions?: Record<string, ResolutionDelivery>; resolutionJob?: string; reportJob?: string; completionReplyJob?: string; reportReview?: Delivery & { job: string };
   lastCheckDelivery?: string; reuseCheck?: boolean; notes?: ReviewNote[]; admitting?: boolean; published?: string };
 export type Workflow = { id: string; organization_id: string; repository_id: string; connection_id: string;
   installation_id: string; number: number; github_rerequest?: { delivery: string; check: number; head: string; base: string; sender: string }; state: WorkflowState };
@@ -322,10 +322,12 @@ export async function advancePull(row: Workflow, worker: Binding, github: PullGi
       message.state.requested = true; await saveMessage(message);
     }
     if (job && terminal(job.job.status) && message.state.job === job.job.id) {
+      if (job.job.status === 'completed' && s.reportJob !== job.job.id) continue;
       const labels = job.job.status === 'completed' ? publicationLabels((await completedReport(job.job.id)).report) : undefined;
       const commentURL = `https://github.com/${worker.full_name}/pull/${row.number}#issuecomment-${s.summary!.id}`;
-      await reply(job.job.status !== 'completed' ? `The [follow-up review](${reviewLink(job.job.id)}) of \`${s.head}\` could not complete.` : labels ? labels.followup.replace(/\{(link|revision)\}/g, (_, key) =>
-        key === 'link' ? `[${roundTitle() || labels.first_comment}](${commentURL})` : '`' + s.head + '`') : `The follow-up review of \`${s.head}\` is complete. The [review comment](${commentURL}) contains the latest result.`);
+      await reply(job.job.status !== 'completed' ? `The [follow-up review](${reviewLink(job.job.id)}) of \`${s.head}\` could not complete.` : labels && labels.followup !== englishPublicationLabels.followup
+        ? labels.followup.replace(/\{(link|revision)\}/g, (_, key) => key === 'link' ? `[${roundTitle() || labels.first_comment}](${commentURL})` : '\`' + s.head + '\`')
+        : completedNotice());
       message.state.done = true; await saveMessage(message);
     } else if (note) {
       await reply(`I’m reviewing \`${s.head}\` again with your note added to the review context. I’ll update this reply and the review comment when the review finishes.`);
@@ -418,6 +420,10 @@ export async function advancePull(row: Workflow, worker: Binding, github: PullGi
     }
   };
   for (const message of messages) if (message.state.requested && !message.state.done && !message.state.ignored) {
+    if (message.intent === 'review' && message.state.delivery?.id && s.completionReplyJob !== s.job) {
+      s.completionReplyJob = s.job;
+      await save();
+    }
     message.state.job = s.job; await saveMessage(message);
   }
   await services.reviewLifecycle.settle(row.organization_id, job);
@@ -496,7 +502,7 @@ export async function advancePull(row: Workflow, worker: Binding, github: PullGi
       await publishSummary(counts + '\n\n' + linkedFindingSummary(report, result.report.findings, deliveries,
         `https://github.com/${worker.full_name}/pull/${row.number}`, result.report.presentation?.github_findings ?? {}, labels), s.job);
     }
-    if (!entries.length) {
+    if (!entries.length && s.completionReplyJob !== job.job.id) {
       if (s.reportReview?.job !== job.job.id) s.reportReview = { job: job.job.id };
       await github.deliverReportReview(s.reportReview!, `<!-- inkspect:review:${row.id}:${job.job.id} -->`, current.head,
         completedNotice(), save, guard);

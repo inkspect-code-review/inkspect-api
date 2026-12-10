@@ -6,6 +6,8 @@ as appropriate. The package's `0.1.0` version is not a claim of a tagged release
 
 ## Unreleased
 
+- 2026-12-10 — Finish requested GitHub reviews in the existing acknowledgment and link to the updated report once.
+
 - 2026-12-10 — Show the rerun command only on the last inline finding published in each GitHub review.
 
 - 2026-12-10 — Accept `@inkspectbot review` in pull request comments and show it in review instructions. Existing GitHub App mentions still work.
