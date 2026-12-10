@@ -244,7 +244,12 @@ export class PullGitHub {
     const missing = pending.filter(entry => !entry.delivery.id);
     if (!missing.length) return;
     if (missing.some(entry => entry.delivery.sending)) throw new Error('review_creation_uncertain');
-    const comments = missing.map(({marker, body, anchor}) => ({...anchor, body: marker + '\n' + body}));
+    // Keep the hint on the same finding across retries, even if its receipt was recovered.
+    const last = entries.at(-1);
+    const comments = missing.map(entry => {
+      const body = entry === last ? entry.body : entry.body.replace(/\n\n[^\n]*`@[a-z0-9-]+ review again`[^\n]*$/i, '');
+      return {...entry.anchor, body: entry.marker + '\n' + body};
+    });
     await guard();
     for (const entry of missing) entry.delivery.sending = true;
     await save();

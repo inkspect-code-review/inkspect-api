@@ -113,9 +113,12 @@ test('a report-only review recovers the submitted review after a lost response',
 
 test('a grouped review recovers only app-owned root receipts after losing the create response', async () => {
   const head = 'a'.repeat(40);
-  const entries = [1,2].map(n => ({ marker: `<!-- inkspect:finding:workflow:job:f${n} -->`,
-    delivery: {} as Delivery, body: 'Finding '+n, anchor: {path:'app.ts',line:n,side:'RIGHT'} }));
-  const roots = entries.map((entry,i) => ({ id:100+i,body:entry.marker+'\n'+entry.body,user:{type:'Bot',login:'review[bot]'} }));
+  const hint = 'Tekrar inceleme için `@custom-bot review again` yazın.';
+  const findings = ['First finding\n\n**Verification**\nCheck the result.', 'Second finding'];
+  const entries = findings.map((body, i) => ({ marker: `<!-- inkspect:finding:workflow:job:f${i + 1} -->`,
+    delivery: {} as Delivery, body: body+'\n\n'+hint, anchor: {path:'app.ts',line:i+1,side:'RIGHT'} }));
+  const roots = entries.map((entry,i) => ({ id:100+i, body:entry.marker+'\n'+findings[i]+(i === 1 ? '\n\n'+hint : ''),
+    user:{type:'Bot',login:'review[bot]'} }));
   let posts = 0, visible = false, savedIntent = false;
   const github: PullGitHub = Object.assign(Object.create(PullGitHub.prototype), {
     worker:{full_name:'team/repo'},number:5,appSlug:'review',
