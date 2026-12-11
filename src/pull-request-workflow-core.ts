@@ -452,18 +452,17 @@ export async function advancePull(row: Workflow, worker: Binding, github: PullGi
         job.snapshot.head !== current.head || job.snapshot.base_tip !== current.base ||
         result.report.run.target.repository_id !== row.repository_id || result.report.run.target.revision_id !== current.head ||
         result.report.run.id !== s.job || result.report.run.status !== 'completed' || result.report.run.freshness !== 'current') {
-      if (job.job.id === s.job) await reviewCheck('incomplete');
+      if (job.job.id === s.job) await reviewCheck('cancelled');
       throw new Error('Report freshness not verified');
     }
     const cutoff = checkThresholds.indexOf(threshold);
     const blocking = result.report.findings.some(finding => overviewSeverities.indexOf(overviewSeverity(finding.severity)) <= cutoff);
-    const complete = result.report.run.coverage_complete && !result.report.verification_gaps.some(gap => gap.blocking);
     const labels = publicationLabels(result.report);
-    const phase = blocking ? 'blocking' : complete ? 'clean' : 'incomplete';
+    const phase = blocking ? 'blocking' : 'clean';
     const range = threshold === 'P0' ? 'P0' : `P0–${threshold}`;
     await reviewCheck(phase, labels && {
       title: labels[`check_${phase}`],
-      summary: phase === 'incomplete' ? labels.incomplete : labels.check_range.replace('{range}', range),
+      summary: labels.check_range.replace('{range}', range),
     });
     const report = reportBody(result.report);
     const deliveries = s.findings ??= {};
@@ -475,6 +474,7 @@ export async function advancePull(row: Workflow, worker: Binding, github: PullGi
     });
     const pending = candidates.filter(({ finding }) => !deliveries[finding.id]);
     const followup: FollowupReport = result.report;
+    const complete = result.report.run.coverage_complete && !result.report.verification_gaps.some(gap => gap.blocking);
     const resolving = complete && (followup.resolved_findings?.length ?? 0) > 0 &&
       (job.snapshot as { base_ref?: string }).base_ref === current.baseRef && !!current.baseRef;
     let threads = pending.length || resolving ? await github.findingThreads(row.id, resolving) : [];

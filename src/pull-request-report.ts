@@ -26,8 +26,8 @@ export const englishPublicationLabels = {
   full_report: 'View the full report in Inkspect', continued: 'Still present from earlier reviews', inline: 'Inline findings',
   followup: 'The follow-up review of {revision} is complete. The latest result is in {link}.', first_comment: 'the first comment',
   verified: 'Verified in {revision}.', view_change: 'View the reviewed change',
-  check_blocking: 'Blocking findings', check_clean: 'No blocking findings', check_incomplete: 'Review incomplete',
-  check_range: 'Blocking severity range: {range}.', incomplete: 'Inkspect could not verify a complete review of this commit.',
+  check_blocking: 'Blocking findings', check_clean: 'No blocking findings',
+  check_range: 'Blocking severity range: {range}.',
 };
 export type PublicationLabels = typeof englishPublicationLabels;
 

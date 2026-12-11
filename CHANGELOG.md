@@ -6,6 +6,8 @@ as appropriate. The package's `0.1.0` version is not a claim of a tagged release
 
 ## Unreleased
 
+- 2026-12-11 — Conclude completed GitHub review checks from the configured finding severity threshold. Coverage gaps stay in the report. Cancel a check if its report belongs to a different or stale revision.
+
 - 2026-12-10 — Publish the first manually requested review directly in its progress comment when automatic reviews are off. Omit empty finding counts from PR summaries.
 
 - 2026-12-10 — Finish requested GitHub reviews in the existing acknowledgment and link to the updated report once.

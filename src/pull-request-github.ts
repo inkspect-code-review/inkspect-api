@@ -11,14 +11,13 @@ export class GitHubFailure extends Error {
 export type Delivery = { id?: number; sending?: boolean; body?: string };
 export class CheckUnavailable extends Error {}
 export type CheckNotice = { title: string; summary: string };
-export type ReviewCheck = { job: string; head: string; id?: number; attempt?: number; threshold?: CheckThreshold; phase?: CheckPhase | 'critical' };
-export type CheckPhase = 'unavailable' | 'queued' | 'paused' | 'in_progress' | 'clean' | 'blocking' | 'incomplete' | 'failed' | 'cancelled';
+export type ReviewCheck = { job: string; head: string; id?: number; attempt?: number; threshold?: CheckThreshold; phase?: CheckPhase | 'critical' | 'incomplete' };
+export type CheckPhase = 'unavailable' | 'queued' | 'paused' | 'in_progress' | 'clean' | 'blocking' | 'failed' | 'cancelled';
 const checkOutputs = {
   unavailable: ['Review unavailable', 'The review cannot proceed.'],
   queued: ['Review queued', 'Waiting for a review worker to start.'],
   paused: ['Review paused', 'The review is waiting to resume.'],
   in_progress: ['Review in progress', 'Inkspect is reviewing this commit.'],
-  incomplete: ['Review incomplete', 'Inkspect could not verify a complete review of this commit.'],
   failed: ['Review failed', 'The review could not finish.'],
   cancelled: ['Review cancelled', 'Review of this revision stopped.'],
 } as const;
@@ -78,7 +77,7 @@ export class PullGitHub {
       : phase === 'clean' ? ['No blocking findings', `Review completed with no findings in the blocking range (${range}).`]
       : checkOutputs[phase];
     const externalId = check.attempt ? `${check.job}/${check.attempt}` : check.job;
-    const conclusions = { unavailable: 'failure', clean: 'success', blocking: 'failure', incomplete: 'action_required', failed: 'failure', cancelled: 'cancelled' };
+    const conclusions = { unavailable: 'failure', clean: 'success', blocking: 'failure', failed: 'failure', cancelled: 'cancelled' };
     const body = { external_id: externalId, details_url: details, output: notice ?? { title, summary },
       ...(phase === 'queued' ? { status: 'queued' } : phase === 'in_progress' || phase === 'paused' ? { status: 'in_progress' } : { status: 'completed', conclusion: conclusions[phase] }) };
     if (!check.id) {
