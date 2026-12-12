@@ -61,14 +61,14 @@ test('concurrent merges, redelivery and a manual refresh share one repository de
   }
 });
 
-test('disabled automation queues only the addressed review and deduplicates redelivery', {
+test('disabled automation accepts explicit review and apply requests and deduplicates redelivery', {
   skip: !process.env.INKSPECT_DEPLOY_TEST_DATABASE_URL,
 }, async () => {
   const schema = 'manual_review_' + randomUUID().replaceAll('-', '');
   const pool = new Pool({ connectionString: process.env.INKSPECT_DEPLOY_TEST_DATABASE_URL, options: '-c search_path=' + schema });
   try {
     await pool.query('CREATE SCHEMA ' + schema);
-    for (const migration of ['002_pull_request_workflows', '003_pull_request_message_notes']) {
+    for (const migration of ['002_pull_request_workflows', '003_pull_request_message_notes','020_apply_suggestion','020_apply_suggestion']) {
       await pool.query(await readFile(new URL('../../migrations/' + migration + '.sql', import.meta.url), 'utf8'));
     }
     await pool.query(`CREATE TABLE "githubConnection"(id text,"organizationId" text,"installationId" text,repositories jsonb);
@@ -87,6 +87,14 @@ test('disabled automation queues only the addressed review and deduplicates rede
     assert.deepEqual((await pool.query('SELECT number FROM api_pull_request_workflow')).rows, [{ number: 9 }]);
     assert.deepEqual((await pool.query('SELECT comment_id,sender,intent FROM api_pull_request_message')).rows,
       [{ comment_id: '123', sender: 'owner', intent: 'review' }]);
+    const actor = {...sender,id:45};
+    const apply = parsePullEvent('pull_request_review_comment', { installation:{id:7},repository:{id:17,full_name:'org/repo'},
+      action:'created',sender:actor,pull_request:{number:9,head:{ref:'feature',sha:'a'.repeat(40)}},
+      comment:{id:124,user:actor,in_reply_to_id:73,body:'@inkspectbot apply'} });
+    assert.ok(apply);
+    await Promise.all([enqueuePullEvent(apply,pool),enqueuePullEvent(apply,pool)]);
+    assert.deepEqual((await pool.query("SELECT reply_to,state,note FROM api_pull_request_message WHERE intent='apply'")).rows,
+      [{reply_to:'73',state:{apply:{actor:45,branch:'feature',head:'a'.repeat(40)}},note:null}]);
   } finally {
     await pool.query('DROP SCHEMA IF EXISTS ' + schema + ' CASCADE');
     await pool.end();

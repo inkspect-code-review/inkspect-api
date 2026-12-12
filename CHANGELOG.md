@@ -6,6 +6,8 @@ as appropriate. The package's `0.1.0` version is not a claim of a tagged release
 
 ## Unreleased
 
+- 2026-12-12 — Accept explicit `@inkspectbot apply` replies on current GitHub suggestions. Check live push access and the original review before committing the displayed edit once on the pinned PR head. Add a dedicated message intent and migration.
+
 - 2026-12-12 — Link delivered inline findings once in GitHub summaries, including findings with verified source ranges and review rule links. Retain details when delivery is unconfirmed.
 
 - 2026-12-12 — Skip the duplicate completion notice on the first PR report. Keep follow-up notifications and command replies when the report changes.

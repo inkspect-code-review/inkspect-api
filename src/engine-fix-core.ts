@@ -229,11 +229,18 @@ export async function commitRepair(worker: Worker, job: EngineJob, files: {path:
   const body = [`Inkspect-Fix: ${job.id}\nSource-Review: ${job.request.fix_of}`,
     'Generated from the reviewed commit. Repository tests were not executed by the fix engine; verify with CI and review.'];
   if (coAuthor) body.push(`Co-Authored-By: ${coAuthor}`);
+  return commitFiles(worker, job.snapshot.fix_branch, job.snapshot.head, files, token, signal,
+    { headline:'fix: address Inkspect review findings', body:body.join('\n\n') }, retainReceipt);
+}
+
+export async function commitFiles(worker: Worker, branch: string, head: string, files: {path:string;content:string}[],
+  token: string, signal: AbortSignal, message: {headline:string;body:string},
+  retainReceipt?: (receipt: {status:number;request_id:string|null;body:string}) => Promise<void>) {
   const response = await fetch('https://api.github.com/graphql', { method:'POST', redirect:'error', signal:AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
     headers: { Authorization:`Bearer ${token}`, 'Content-Type':'application/json', 'User-Agent':'Inkspect-API' },
     body:JSON.stringify({ query:'mutation Fix($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid } } }', variables:{ input:{
-      branch:{ repositoryNameWithOwner:worker.full_name, branchName:job.snapshot.fix_branch }, expectedHeadOid:job.snapshot.head,
-      message:{ headline:'fix: address Inkspect review findings', body:body.join('\n\n') },
+      branch:{ repositoryNameWithOwner:worker.full_name, branchName:branch }, expectedHeadOid:head,
+      message,
       fileChanges:{ additions:files.map(file => ({ path:file.path, contents:Buffer.from(file.content).toString('base64') })) },
     } } }) });
   // A small bounded receipt is all that is expected from this mutation.

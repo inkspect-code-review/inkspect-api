@@ -6,8 +6,9 @@ import { unified } from 'unified';
 import remarkParse from 'remark-parse';
 
 const positive = (v: unknown): v is number => Number.isSafeInteger(v) && Number(v) > 0;
+export type ApplyRequest = { head: string; branch: string; actor: number };
 export type PullEvent = { installation: number; repository: number; fullName: string; number: number; mergedAt?: string; pullState?: { value: PullState; at: string };
-  message?: { id: number; kind: 'issue' | 'inline'; sender: string; intent: 'review' | 'explain'; replyTo?: number; note?: string } };
+  message?: { id: number; kind: 'issue' | 'inline'; sender: string; intent: 'review' | 'explain' | 'apply'; replyTo?: number; note?: string; apply?: ApplyRequest } };
 
 // Notes stay well inside the engine's 2000-byte review-note bound.
 export const NOTE_BYTES = 1500;
@@ -59,12 +60,20 @@ function boundBytes(text: string, limit: number) {
   return out.trimEnd() + '…';
 }
 
-// A comment addressed to the App asks for a review when it carries any text
-// besides the mention; that text becomes the note. A bare mention gets help.
-// Quotes, HTML comments and code are never treated as addressing the App.
-export function addressedRequest(body: string, login = appLogin()): { addressed: boolean; review: boolean; note?: string } {
+// Only an entire plain-text reply can authorize a write. In particular,
+// indentation can turn a line into a Markdown code block.
+export function isApplyCommand(body: string, login = appLogin()) {
+  const command = body.trim();
+  return mention(login, 'iu', '[ \\t]+apply$').exec(command)?.index === 0
+    && addressedProse(body).trim() === command;
+}
+
+export function addressedRequest(body: string, login = appLogin()): { addressed: boolean; review: boolean; note?: string; apply?: boolean } {
+  if (isApplyCommand(body, login)) return { addressed: true, review: false, apply: true };
   const own = body.replace(/\r\n?/g, '\n').replace(/<!--[\s\S]*?-->/g, '').split('\n').filter(line => !/^\s*>/.test(line)).join('\n');
   const prose = addressedProse(body);
+  // An ambiguous write instruction must never fall through to review admission.
+  if (mention(login, 'iu', '[, :;\\s]+apply\\b').test(prose)) return { addressed: false, review: false };
   if (!mention(login).test(prose)) return { addressed: false, review: false };
   // Lone surrogates become U+FFFD so the note is valid UTF-8 for the engine.
   const text = own.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '\uFFFD').replace(mention(login, 'giu', '[,:;]?'), ' ')
@@ -92,19 +101,29 @@ export function parsePullEvent(event: string, data: any): PullEvent | null {
     if (data.action !== 'created' || data.sender?.type !== 'User' || data.comment?.user?.type !== 'User' ||
         !positive(data.comment?.id) || typeof data.comment.body !== 'string' || data.comment.user.login !== data.sender.login ||
         typeof data.sender.login !== 'string' || !/^[A-Za-z0-9-]{1,100}$/.test(data.sender.login)) return null;
-    const body = data.comment.body.slice(0, 8000);
-    const request = addressedRequest(body);
+    // Never truncate an instruction into an exact write command.
+    const request = addressedRequest(data.comment.body.slice(0, 8000));
+    if (request.apply && data.comment.body.length > 8000) return null;
     // Human conversations, including replies to our findings, are not commands
     // unless this comment explicitly addresses the App in its own prose.
     if (!request.addressed) return null;
     if (event === 'issue_comment' && !data.issue?.pull_request) return null;
     number = event === 'issue_comment' ? data.issue.number : data.pull_request?.number;
+    let apply: ApplyRequest | undefined;
+    if (request.apply) {
+      const head = data.pull_request?.head;
+      if (event !== 'pull_request_review_comment' || !positive(data.comment.in_reply_to_id)
+        || !positive(data.sender.id) || data.sender.id !== data.comment.user.id
+        || !/^[0-9a-f]{40}$/.test(head?.sha) || typeof head.ref !== 'string' || !head.ref || head.ref.length > 255) return null;
+      apply = { head: head.sha, branch: head.ref, actor: data.sender.id };
+    }
     // An inline note keeps the commented location so "this line" stays meaningful.
     const where = event === 'pull_request_review_comment' && typeof data.comment.path === 'string' && /^[^\p{Cc}]{1,300}$/u.test(data.comment.path)
       ? `${data.comment.path}${positive(data.comment.line) ? `:${data.comment.line}` : ''}: ` : '';
     const note = request.note ? boundBytes(where + request.note, NOTE_BYTES) : undefined;
     message = { id: data.comment.id, kind: event === 'issue_comment' ? 'issue' : 'inline', sender: data.sender.login,
-      intent: request.review ? 'review' : 'explain', ...(positive(data.comment.in_reply_to_id) ? { replyTo: data.comment.in_reply_to_id } : {}),
+      intent: apply ? 'apply' : request.review ? 'review' : 'explain', ...(apply ? { apply } : {}),
+      ...(positive(data.comment.in_reply_to_id) ? { replyTo: data.comment.in_reply_to_id } : {}),
       ...(note ? { note } : {}) };
   } else return null;
   if (!positive(number) || number > 2147483647) return null;
@@ -140,15 +159,15 @@ export async function enqueuePullEvent(event: PullEvent, pool = database()) {
         WHERE excluded.merged_at > api_merge_index_refresh.merged_at`,
         [binding.organizationId,String(event.repository),binding.id,event.installation,event.mergedAt,randomUUID()]);
     }
-    if (binding.automatic === false && event.message?.intent !== 'review') { await tx.query('COMMIT'); return; }
+    if (binding.automatic === false && event.message?.intent !== 'review' && event.message?.intent !== 'apply') { await tx.query('COMMIT'); return; }
     const row = (await tx.query(`INSERT INTO api_pull_request_workflow(id,organization_id,repository_id,connection_id,installation_id,number)
       VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(organization_id,repository_id,connection_id,installation_id,number)
       DO UPDATE SET wake_at=clock_timestamp(),next_run_at=clock_timestamp() RETURNING id`,
     [randomUUID(), binding.organizationId, String(event.repository), binding.id, event.installation, event.number])).rows[0];
     if (event.message) {
       const m = event.message;
-      await tx.query(`INSERT INTO api_pull_request_message(workflow_id,comment_id,kind,sender,intent,reply_to,note) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING`,
-      [row.id, m.id, m.kind, m.sender, m.intent, m.replyTo ?? null, m.note ?? null]);
+      await tx.query(`INSERT INTO api_pull_request_message(workflow_id,comment_id,kind,sender,intent,reply_to,note,state) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT DO NOTHING`,
+      [row.id, m.id, m.kind, m.sender, m.intent, m.replyTo ?? null, m.note ?? null, m.apply ? { apply: m.apply } : {}]);
     }
     await tx.query('COMMIT');
   } catch (error) { await tx.query('ROLLBACK'); throw error; } finally { tx.release(); }

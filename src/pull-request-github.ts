@@ -25,7 +25,9 @@ export type PullSnapshot = { head: string; base: string; baseRef: string; open: 
 export type PublishedComment = { updated_at?: string; created_at?: string; id: number; body: string; user?: { type: string; login?: string }; performed_via_github_app?: { id: number }; issue_url?: string; in_reply_to_id?: number; path?: string; line?: number };
 
 export type ReviewEntry = { marker: string; body: string; delivery: Delivery; anchor: { path: string; line: number; side: string; start_line?: number; start_side?: string } };
-export type FindingThread = { id: number; nodeId?: string; originalHead?: string; outdated?: boolean; scope?: string; job: string; finding: string; path: string; line: number; body: string };
+export const withoutReviewHint = (body: string) => body.replace(/\n\n[^\n]*`@[a-z0-9-]+ review again`[^\n]*$/i, '');
+export const applyHint = '\n\nReply `@inkspectbot apply` to commit this suggestion with Inkspect.';
+export type FindingThread = { id: number; nodeId?: string; originalHead?: string; outdated?: boolean; scope?: string; job: string; finding: string; path: string; line: number; endLine?: number; body: string };
 const threadQuery = `query FindingThreads($owner: String!, $repo: String!, $number: Int!, $cursor: String, $history: Boolean!) {
   repository(owner: $owner, name: $repo) { pullRequest(number: $number) {
     reviewThreads(first: 50, after: $cursor) {
@@ -38,7 +40,8 @@ const threadQuery = `query FindingThreads($owner: String!, $repo: String!, $numb
 }`;
 
 export class PullGitHub {
-  private constructor(private worker: Worker, private number: number, private token: string, private signal: AbortSignal, readonly checksEnabled: boolean, private appSlug?: string, private contentsWriteGranted = false) {}
+  private suggestionBranch = false;
+  private constructor(private worker: Worker, private number: number, private token: string, readonly signal: AbortSignal, readonly checksEnabled: boolean, private appSlug?: string, private contentsWriteGranted = false) {}
   static async open(worker: Worker, number: number, signal: AbortSignal, contents: boolean | "write" = false, reviewChecks = false) {
     const access = await repositoryAccess(worker, signal, contents, true, reviewChecks);
     return new PullGitHub(worker, number, access.token, signal, access.checks, access.appSlug, access.contentsWriteGranted);
@@ -119,6 +122,8 @@ export class PullGitHub {
     if (pull.number !== this.number || String(pull.base?.repo?.id) !== this.worker.repository_id ||
         pull.base?.repo?.full_name?.toLowerCase() !== this.worker.full_name.toLowerCase() ||
         !/^[a-f0-9]{40}$/.test(pull.head?.sha) || !/^[a-f0-9]{40}$/.test(pull.base?.sha) || typeof pull.base.ref !== 'string' || !pull.base.ref || typeof pull.draft !== 'boolean') throw new Error('GitHub snapshot mismatch');
+    this.suggestionBranch = String(pull.head.repo?.id) === this.worker.repository_id && !!pull.head.ref
+      && pull.head.ref !== pull.base.ref && pull.head.ref !== pull.base.repo.default_branch;
     return { head: pull.head.sha, base: pull.base.sha, baseRef: pull.base.ref, open: pull.state === 'open', draft: pull.draft,
       title: typeof pull.title === 'string' ? pull.title.trim() || undefined : undefined,
       author: typeof pull.user?.login === 'string' ? pull.user.login : undefined };
@@ -127,8 +132,9 @@ export class PullGitHub {
   async commentEyes(kind: 'issue' | 'inline', id: string) {
     await this.request(`${this.root}/${kind === 'issue' ? 'issues' : 'pulls'}/comments/${id}/reactions`, 'POST', { content: 'eyes' });
   }
-  async canReview(sender: string) {
+  async canReview(sender: string, actor?: number) {
     const access = await this.request(`${this.root}/collaborators/${encodeURIComponent(sender)}/permission`);
+    if (actor !== undefined && access.user?.id !== actor) return false;
     return ['admin', 'maintain', 'write'].includes(access.permission) || access.user?.permissions?.push === true;
   }
   owns(comment: PublishedComment) {
@@ -177,7 +183,8 @@ export class PullGitHub {
           const scope = root.diffHunk && Number.isInteger(originalLine)
             ? patchRightLines(root.diffHunk).scopes.get(originalLine) : undefined;
           if (thread.isOutdated && !includeOutdated && !scope) continue;
-          threads.push({ id, nodeId: thread.id, originalHead: root.originalCommit?.oid, outdated: thread.isOutdated, scope, job: marker[2], finding: marker[3], path: thread.path, line, body: root.body.slice(marker[0].length) });
+          threads.push({ id, nodeId: thread.id, originalHead: root.originalCommit?.oid, outdated: thread.isOutdated, scope, job: marker[2], finding: marker[3], path: thread.path, line,
+            endLine: thread.isOutdated ? thread.originalLine : thread.line, body: root.body.slice(marker[0].length) });
         }
       }
       if (!connection.pageInfo.hasNextPage) return threads.sort((a, b) => a.id - b.id);
@@ -246,8 +253,10 @@ export class PullGitHub {
     // Keep the hint on the same finding across retries, even if its receipt was recovered.
     const last = entries.at(-1);
     const comments = missing.map(entry => {
-      const body = entry === last ? entry.body : entry.body.replace(/\n\n[^\n]*`@[a-z0-9-]+ review again`[^\n]*$/i, '');
-      return {...entry.anchor, body: entry.marker + '\n' + body};
+      const body = entry === last ? entry.body : withoutReviewHint(entry.body);
+      const hint = this.suggestionBranch && this.contentsWriteGranted && /^`{3,}suggestion$/m.test(body)
+        && !entry.anchor.path.split('/').some(part => part.startsWith('.')) ? applyHint : '';
+      return {...entry.anchor, body: entry.marker + '\n' + body + hint};
     });
     await guard();
     for (const entry of missing) entry.delivery.sending = true;

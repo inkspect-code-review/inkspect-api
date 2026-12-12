@@ -19,6 +19,7 @@ import { originalThread, linkedFindingSummary } from "./continuing-findings";
 import { findingBody, reportBody, safeText, englishPublicationLabels, publicationLabels } from "./pull-request-report";
 import { INVALID_IGNORE, REVIEW_BUDGET_LIMIT, reviewBudgetNotice } from "./engine-contract";
 import { reviewCommandLogin } from "./pull-request-events";
+import { applySuggestion, type ApplyState } from "./apply-suggestion";
 import { isIgnoredAuthor, defaultAutomaticRoundLimit, checkThresholds, type CheckThreshold } from "./review-settings";
 
 const ignoreDocs = '[how `.inkspectignore` works](https://inkspect.si/inkspectignore)';
@@ -33,8 +34,8 @@ export type WorkflowState = { automaticRounds?: number; manualAdmission?: boolea
 export type Workflow = { id: string; organization_id: string; repository_id: string; connection_id: string;
   installation_id: string; number: number; github_rerequest?: { delivery: string; check: number; head: string; base: string; sender: string }; state: WorkflowState };
 type Binding = Worker & { subject: string; automatic: boolean; automatic_round_limit?: number; check_threshold?: CheckThreshold; ignored_authors?: string[] };
-type Message = { comment_id: string; kind: 'issue' | 'inline'; sender: string; intent: 'review' | 'explain'; reply_to: string | null;
-  note?: string | null; state: { ignored?: boolean; eyes?: boolean; requested?: boolean; job?: string; done?: boolean; delivery?: Delivery } };
+type Message = { comment_id: string; kind: 'issue' | 'inline'; sender: string; intent: 'review' | 'explain' | 'apply'; reply_to: string | null;
+  note?: string | null; state: ApplyState & { eyes?: boolean; requested?: boolean; job?: string } };
 const terminal = (status: string) => ['completed', 'failed', 'cancelled'].includes(status);
 // Mirrors the engine's bounds: at most five notes and 2000 bytes per review.
 const fitsNotes = (notes: ReviewNote[], note: ReviewNote) =>
@@ -172,6 +173,18 @@ export async function advancePull(row: Workflow, worker: Binding, github: PullGi
   };
   const completedNotice = () => `Review complete. [View the updated report](https://github.com/${worker.full_name}/pull/${row.number}#issuecomment-${s.summary!.id}).`;
   const repliesInSummary = (message: Message) => message.kind === 'issue' && s.summaryRequest === message.comment_id;
+  // An apply reply cannot become a review note or a paid review request.
+  // Re-read the PR on the next pass because the head may have changed.
+  const command = messages.find(m => m.intent === 'apply' && !m.state.done && !m.state.ignored);
+  if (command) {
+    if (!current.open || current.draft) {
+      command.state.ignored = true;
+      await saveMessage(command);
+    } else {
+      await applySuggestion(row, worker, github, command, () => saveMessage(command), guard, guardBinding);
+    }
+    return 1000;
+  }
   if (!current.open || current.draft) {
     await stopCheck();
     s.stopped = true; await save();

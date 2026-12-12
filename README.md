@@ -41,6 +41,27 @@ Workspace owners and admins configure automatic reviews through `/api/review-set
   automatic reviews on recheck and revisit known PRs when an author is removed.
   Completed reports and manually requested reviews remain available.
 
+### Applying an inline suggestion
+
+Use GitHub's **Commit suggestion** on an eligible inline review comment to apply
+the displayed patch yourself. A written recommendation alone has no patch.
+
+To have the App commit that exact suggestion, reply directly to its inline
+comment with `@inkspectbot apply` on a line by itself. Subscribe the App to
+**Pull request review comment** events and grant **Contents: write** and
+**Pull requests: write**. The sender must have push access. The PR worker
+checks the live command, open thread, recorded delivery, exact reviewed SHA,
+base and branch before committing. It accepts only the current published
+review on an open, non-draft feature branch in the connected repository.
+Forks, hidden paths, executable files, symlinks and files over 256,000 bytes
+are excluded from bot application. A new review is needed after a push.
+
+The command never generates a new patch or invokes a model. A resulting push
+can trigger a normal follow-up review if automation is enabled. The bot does
+not run repository tests or resolve the thread on commit. Check CI and the
+next review. After an uncertain response, inspect the branch before retrying.
+Upgrade the database and PR worker before enabling the new webhook handler.
+
 To close inline findings automatically after a follow-up review verifies the fix,
 grant the GitHub App **Pull requests: write** and **Contents: write**. Existing
 installations must approve any newly requested permissions. The PR worker requests
