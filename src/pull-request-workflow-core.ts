@@ -506,6 +506,11 @@ export async function advancePull(row: Workflow, worker: Binding, github: PullGi
       delivery: deliveries[finding.id], marker: `<!-- inkspect:finding:${row.id}:${s.job}:${finding.id} -->`,
       body: findingBody(result.report, finding.id), anchor: { path: finding.location.path, ...anchor },
     }] : []);
+    // Persist the follow-up plan with the summary receipt. Once published,
+    // reportJob points at this run and cannot tell a first report from an edit.
+    if (!entries.length && s.summary?.id && s.reportJob && s.reportJob !== s.job && s.completionReplyJob !== s.job) {
+      s.reportReview = { job: job.job.id };
+    }
     try {
       if (entries.length) await github.deliverReview(entries, s.head!, save, guard);
     } finally {
@@ -518,9 +523,8 @@ export async function advancePull(row: Workflow, worker: Binding, github: PullGi
       await publishSummary((result.report.findings.length ? counts + '\n\n' : '') + linkedFindingSummary(report, result.report.findings, deliveries,
         `https://github.com/${worker.full_name}/pull/${row.number}`, result.report.presentation?.github_findings ?? {}, labels), s.job);
     }
-    if (!entries.length && s.completionReplyJob !== job.job.id) {
-      if (s.reportReview?.job !== job.job.id) s.reportReview = { job: job.job.id };
-      await github.deliverReportReview(s.reportReview!, `<!-- inkspect:review:${row.id}:${job.job.id} -->`, current.head,
+    if (!entries.length && s.reportReview?.job === job.job.id && s.completionReplyJob !== job.job.id) {
+      await github.deliverReportReview(s.reportReview, `<!-- inkspect:review:${row.id}:${job.job.id} -->`, current.head,
         completedNotice(), save, guard);
     }
     if (resolving) {
