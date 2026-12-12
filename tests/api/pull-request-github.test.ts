@@ -281,6 +281,26 @@ test('summary links posted finding titles and retains unmatched findings and rep
   assert.equal(linkedFindingSummary(body, findings, {a:{}}, 'unused', inlineBodies), body);
 });
 
+test('verified inline findings appear once as links while undelivered details stay in the summary', () => {
+  const findings = ['one', 'two', 'three'].map(id => ({ id, title: 'Issue ' + id }));
+  const rule = '[REVIEW.md:8](https://github.com/org/repo/blob/main/REVIEW.md#L8)\n\n';
+  const proof = 'Verified in 123abc456def.\n- src/one.ts:9–11\n- src/two.ts:18–18\n\n';
+  const intro = '## Review summary\n\nChange overview\n\n### Scores\n\n4/5\n\n```mermaid\nflowchart TD\na --> b\n```\n\n';
+  const footer = '[View the full report in Inkspect](https://example.test)\n\n---';
+  const block = (id: string) => `#### P2 · Issue ${id}\n\nLocation: src/${id}.ts\n\n${id === 'one' ? rule : ''}**Reason:** why ${id}\n\n${proof}**Suggested fix:** fix\n\n**Verification:** verify\n\n`;
+  const report = intro + '### Findings\n\n' + findings.map(f => block(f.id)).join('') + footer;
+  const bodies = Object.fromEntries(findings.map(({id}) => [id, `**P2 · Issue ${id}**\n\nwhy ${id}\n\n**Suggested fix**\nfix\n\n${id === 'one' ? rule : ''}${proof}**Verification**\nverify`]));
+  const posted = linkedFindingSummary(report, findings, {one:{id:123},two:{continued:456}}, 'pull', bodies);
+  assert.ok(posted.startsWith(intro));
+  assert.ok(posted.includes(block('three') + footer));
+  assert.ok(!posted.includes('why one') && !posted.includes('why two'));
+  assert.ok(!posted.includes('### Inline findings'));
+  assert.equal(posted.match(/#discussion_r123/g)?.length, 1);
+  assert.equal(posted.match(/#discussion_r456/g)?.length, 1);
+  const mismatch = report.replace('123abc456def', '999abc456def');
+  assert.ok(linkedFindingSummary(mismatch, findings, {one:{id:123}}, 'pull', bodies).startsWith(mismatch));
+});
+
 test('a partially recognized summary cannot transfer an inline receipt to the next finding', () => {
   const findings = [{ id: 'first', title: 'First' }, { id: 'second', title: 'Second' }];
   const inlineBodies = Object.fromEntries(findings.map(f => [f.id, `**P2 · ${f.title}**\n\nDetails`]));

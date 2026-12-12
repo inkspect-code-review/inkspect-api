@@ -62,13 +62,26 @@ export function linkedFindingSummary(report: string, findings: SummaryFinding[],
     const [intro, section] = parts;
     // The summary has no finding IDs. Require contiguous v1 blocks in report
     // order and check each heading against the engine's ID-keyed inline body.
-    const block = new RegExp(String.raw`#### ([^\n]+)\n\n${escapeRegex(labels.location)}: [^\n]+\n\n\*\*${escapeRegex(labels.reason)}:\*\* [^\n]*\n\n\*\*${escapeRegex(labels.fix)}:\*\* [^\n]*\n\n\*\*${escapeRegex(labels.verification)}:\*\* [^\n]*\n\n`, 'y');
+    // A v1 block may also contain a base-rule link and verified source
+    // ranges. Only collapse those when the matching inline body has them too.
+    const rule = String.raw`(\[[^\n]+\]\(https://github\.com/[^\n]+#L\d+\)\n\n)?`;
+    const verified = labels.verified.split('{revision}').map(escapeRegex).join('[a-fA-F0-9]{1,12}');
+    const evidence = String.raw`(${verified}(?:\n- [^\n]+:\d+–\d+)*\n\n)?`;
+    const block = new RegExp([
+      String.raw`#### ([^\n]+)\n\n${escapeRegex(labels.location)}: [^\n]+\n\n`,
+      rule,
+      String.raw`\*\*${escapeRegex(labels.reason)}:\*\* [^\n]*\n\n`,
+      evidence,
+      String.raw`\*\*${escapeRegex(labels.fix)}:\*\* [^\n]*\n\n\*\*${escapeRegex(labels.verification)}:\*\* [^\n]*\n\n`,
+    ].join(''), 'y');
     const blocks: string[] = [];
     const headings = new Set<string>();
     let end = 0;
     for (const finding of findings) {
       const match = block.exec(section);
-      if (!match || headings.has(match[1]) || !inlineBodies[finding.id]?.startsWith(`**${match[1]}**\n\n`)) break;
+      const inline = inlineBodies[finding.id];
+      if (!match || headings.has(match[1]) || !inline?.startsWith(`**${match[1]}**\n\n`)) break;
+      if ([match[2], match[3]].some(extra => extra && !inline.includes('\n\n' + extra))) break;
       headings.add(match[1]);
       blocks.push(match[0]);
       end = block.lastIndex;
